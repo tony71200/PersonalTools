@@ -192,3 +192,144 @@ def read_generation_metadata(img):
     else:
         return None
     return {"format": fmt, "positive": positive, "negative": negative}
+
+
+MAX_RGB_DIST = (3 * 255.0 ** 2) ** 0.5
+SSIM_C1 = (0.01 * 255.0) ** 2
+SSIM_C2 = (0.03 * 255.0) ** 2
+
+
+def cuda_available():
+    if torch is None:
+        return False
+    try:
+        return torch.cuda.is_available()
+    except Exception:
+        return False
+
+
+def hamming_matrix(bits):
+    """Pairwise Hamming distance of 0/1 rows via two matmuls (exact for 64-bit hashes)."""
+    b = np.asarray(bits, dtype=np.float32)
+    return b @ (1.0 - b).T + (1.0 - b) @ b.T
+
+
+def prompt_similarity_matrix(token_lists):
+    """Cosine similarity of word-count vectors: (N x N matrix, has_prompt bool vector)."""
+    vocab = {}
+    rows, cols, vals = [], [], []
+    for i, tokens in enumerate(token_lists):
+        counts = defaultdict(int)
+        for tok in tokens:
+            counts[vocab.setdefault(tok, len(vocab))] += 1
+        for col, cnt in counts.items():
+            rows.append(i)
+            cols.append(col)
+            vals.append(cnt)
+
+    # shortcut: dense N x V matrix, fine below ~1000 images; switch to scipy.sparse if N*V gets huge.
+    x = np.zeros((len(token_lists), max(len(vocab), 1)), dtype=np.float32)
+    x[rows, cols] = vals
+    has_prompt = x.sum(axis=1) > 0
+    x /= np.maximum(np.linalg.norm(x, axis=1, keepdims=True), 1e-12)
+    return np.clip(x @ x.T, 0.0, 1.0), has_prompt
+
+
+def base_image_sim_matrix(p_hashes, d_hashes, colors, brightness):
+    """0.50*hash + 0.15*color + 0.05*brightness similarity for every pair (same weights as v2)."""
+    hash_sim = 0.5 * (1.0 - hamming_matrix(p_hashes) / 64.0) + 0.5 * (1.0 - hamming_matrix(d_hashes) / 64.0)
+    c = np.asarray(colors, dtype=np.float32)
+    color_sim = 1.0 - np.sqrt(((c[:, None, :] - c[None, :, :]) ** 2).sum(axis=-1)) / MAX_RGB_DIST
+    b = np.asarray(brightness, dtype=np.float32).reshape(-1)
+    bright_sim = 1.0 - np.abs(b[:, None] - b[None, :]) / 255.0
+    return 0.50 * hash_sim + 0.15 * color_sim + 0.05 * bright_sim
+
+
+def _ssim_map(mu_x, mu_y, mean_xx, mean_yy, mean_xy):
+    """SSIM per window from local means; plain arithmetic so it works on numpy and torch."""
+    sigma_x = mean_xx - mu_x * mu_x
+    sigma_y = mean_yy - mu_y * mu_y
+    sigma_xy = mean_xy - mu_x * mu_y
+    numerator = (2.0 * mu_x * mu_y + SSIM_C1) * (2.0 * sigma_xy + SSIM_C2)
+    denominator = (mu_x * mu_x + mu_y * mu_y + SSIM_C1) * (sigma_x + sigma_y + SSIM_C2)
+    return numerator / denominator
+
+
+def _box_mean7(a):
+    """7x7 mean filter without padding (same output as avg_pool2d(kernel=7, stride=1))."""
+    s = np.cumsum(np.cumsum(a, axis=1), axis=2)
+    s = np.pad(s, ((0, 0), (1, 0), (1, 0)))
+    return (s[:, 7:, 7:] - s[:, :-7, 7:] - s[:, 7:, :-7] + s[:, :-7, :-7]) / 49.0
+
+
+def ssim_pairs_cpu(gray_images, pairs, batch_size=SSIM_CPU_BATCH_SIZE):
+    """SSIM for each pair with numpy (float64 keeps the integral image exact enough)."""
+    gray = np.asarray(gray_images, dtype=np.float64)
+    pairs = np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
+    scores = np.empty((len(pairs),), dtype=np.float64)
+    for start in tqdm(range(0, len(pairs), batch_size), desc="SSIM batches (CPU)"):
+        batch = pairs[start:start + batch_size]
+        x = gray[batch[:, 0]]
+        y = gray[batch[:, 1]]
+        ssim_map = _ssim_map(_box_mean7(x), _box_mean7(y), _box_mean7(x * x), _box_mean7(y * y), _box_mean7(x * y))
+        scores[start:start + len(batch)] = ssim_map.mean(axis=(1, 2))
+    return np.clip(scores, 0.0, 1.0)
+
+
+def ssim_pairs_gpu(gray_images, pairs, batch_size=SSIM_BATCH_SIZE):
+    """SSIM for each pair on CUDA; scores stay on the GPU until one final copy."""
+    device = torch.device("cuda")
+    images = torch.as_tensor(np.asarray(gray_images, dtype=np.float32), device=device).unsqueeze(1)
+    pair_t = torch.as_tensor(np.asarray(pairs, dtype=np.int64).reshape(-1, 2), device=device)
+
+    def pool(t):
+        return F.avg_pool2d(t, kernel_size=7, stride=1)
+
+    scores = []
+    for start in tqdm(range(0, len(pair_t), batch_size), desc="SSIM batches (GPU)"):
+        batch = pair_t[start:start + batch_size]
+        x = images[batch[:, 0]]
+        y = images[batch[:, 1]]
+        scores.append(_ssim_map(pool(x), pool(y), pool(x * x), pool(y * y), pool(x * y)).mean(dim=(1, 2, 3)))
+    if not scores:
+        return np.empty((0,), dtype=np.float64)
+    return torch.cat(scores).clamp(0.0, 1.0).cpu().numpy().astype(np.float64)
+
+
+def find_duplicate_pairs(p_hashes, d_hashes, colors, brightness, gray_images, token_lists,
+                         threshold, img_weight, use_gpu):
+    """Return (K, 2) index pairs i < j whose final score reaches the threshold."""
+    n = len(token_lists)
+    if n < 2:
+        return np.empty((0, 2), dtype=np.int64)
+    meta_weight = 1.0 - img_weight
+
+    t0 = time.perf_counter()
+    base = base_image_sim_matrix(p_hashes, d_hashes, colors, brightness)
+    prompt_sim, has_prompt = prompt_similarity_matrix(token_lists)
+    both = has_prompt[:, None] & has_prompt[None, :]
+
+    # Upper bound with SSIM = 1; prompt_sim is already exact, so this prunes before SSIM.
+    upper = base + SSIM_WEIGHT
+    max_final = np.where(both, img_weight * upper + meta_weight * prompt_sim, upper)
+    candidates = np.argwhere(np.triu(max_final >= threshold, k=1))
+    print(f"[time] score matrices: {time.perf_counter() - t0:.2f}s "
+          f"({len(candidates)} / {n * (n - 1) // 2} pairs need SSIM)")
+    if len(candidates) == 0:
+        return np.empty((0, 2), dtype=np.int64)
+
+    t0 = time.perf_counter()
+    ssim = None
+    if use_gpu:
+        try:
+            ssim = ssim_pairs_gpu(gray_images, candidates)
+        except RuntimeError as e:  # CUDA OOM / driver errors are RuntimeError subclasses
+            print(f"Warning: GPU SSIM failed ({e}). Falling back to CPU SSIM.")
+    if ssim is None:
+        ssim = ssim_pairs_cpu(gray_images, candidates)
+    print(f"[time] SSIM: {time.perf_counter() - t0:.2f}s")
+
+    i, j = candidates[:, 0], candidates[:, 1]
+    image_score = base[i, j] + SSIM_WEIGHT * ssim
+    final = np.where(both[i, j], img_weight * image_score + meta_weight * prompt_sim[i, j], image_score)
+    return candidates[final >= threshold].astype(np.int64)

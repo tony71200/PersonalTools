@@ -2,6 +2,17 @@ import unittest
 import io
 import json
 import os
+import subprocess
+import sys
+from unittest.mock import patch
+
+import numpy as np
+
+try:
+    import torch
+except ImportError:
+    torch = None
+HAS_CUDA = torch is not None and torch.cuda.is_available()
 
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
@@ -214,6 +225,106 @@ class RealSampleTest(unittest.TestCase):
                     self.assertTrue(traced == "" or expected.startswith(traced[:60]), traced[:120])
                 checked += 1
         self.assertGreater(checked, 0)
+
+
+def synthetic_arrays():
+    """Images 0 and 1 are identical; image 2 differs in every feature."""
+    gradient = np.tile(np.linspace(0, 255, 128, dtype=np.float32), (128, 1))
+    noise = np.random.default_rng(0).uniform(0, 255, (128, 128)).astype(np.float32)
+    p = np.zeros((3, 64), np.float32)
+    p[2] = 1
+    colors = np.array([[10, 10, 10], [10, 10, 10], [250, 250, 250]], np.float32)
+    brightness = np.array([10, 10, 250], np.float32)
+    gray = np.stack([gradient, gradient, noise])
+    return p, p.copy(), colors, brightness, gray
+
+
+class PromptSimilarityTest(unittest.TestCase):
+    def test_cosine_and_has_prompt(self):
+        sim, has = cd3.prompt_similarity_matrix([["a", "b"], ["b", "a"], ["c"], []])
+        self.assertAlmostEqual(float(sim[0, 1]), 1.0, places=5)
+        self.assertAlmostEqual(float(sim[0, 2]), 0.0, places=5)
+        self.assertEqual(has.tolist(), [True, True, True, False])
+
+    def test_all_empty(self):
+        sim, has = cd3.prompt_similarity_matrix([[], []])
+        self.assertEqual(has.tolist(), [False, False])
+        self.assertEqual(sim.shape, (2, 2))
+
+
+class ImageScoreTest(unittest.TestCase):
+    def test_hamming_matrix(self):
+        bits = np.array([[0, 0, 1, 1], [0, 1, 1, 0]], np.float32)
+        self.assertEqual(cd3.hamming_matrix(bits).tolist(), [[0, 2], [2, 0]])
+
+    def test_base_image_sim(self):
+        p, d, colors, brightness, _ = synthetic_arrays()
+        base = cd3.base_image_sim_matrix(p, d, colors, brightness)
+        self.assertAlmostEqual(float(base[0, 1]), 0.70, places=4)
+        self.assertLess(float(base[0, 2]), 0.05)
+
+    def test_box_mean7_matches_naive_mean(self):
+        a = np.random.default_rng(2).uniform(0, 255, (2, 10, 9))
+        out = cd3._box_mean7(a)
+        self.assertEqual(out.shape, (2, 4, 3))
+        self.assertAlmostEqual(out[1, 2, 1], a[1, 2:9, 1:8].mean(), places=8)
+
+    def test_ssim_pairs_cpu(self):
+        *_, gray = synthetic_arrays()
+        scores = cd3.ssim_pairs_cpu(gray, np.array([[0, 1], [0, 2]]), batch_size=1)
+        self.assertAlmostEqual(float(scores[0]), 1.0, places=6)
+        self.assertLess(float(scores[1]), 0.5)
+
+    @unittest.skipUnless(HAS_CUDA, "CUDA not available")
+    def test_ssim_gpu_matches_cpu(self):
+        *_, gray = synthetic_arrays()
+        pairs = np.array([[0, 1], [0, 2], [1, 2]])
+        cpu = cd3.ssim_pairs_cpu(gray, pairs)
+        gpu = cd3.ssim_pairs_gpu(gray, pairs)
+        self.assertLess(float(np.abs(cpu - gpu).max()), 1e-3)
+
+
+class FindDuplicatePairsTest(unittest.TestCase):
+    def test_image_only(self):
+        p, d, colors, brightness, gray = synthetic_arrays()
+        pairs = cd3.find_duplicate_pairs(p, d, colors, brightness, gray, [[], [], []], 0.9, 1.0, False)
+        self.assertEqual(pairs.tolist(), [[0, 1]])
+
+    def test_prompt_dominates_with_default_weight(self):
+        # Same prompt, different pixels -> duplicate; same pixels, different prompt -> not.
+        p, d, colors, brightness, gray = synthetic_arrays()
+        tokens = [["cat"], ["dog"], ["cat"]]
+        pairs = cd3.find_duplicate_pairs(p, d, colors, brightness, gray, tokens, 0.9, 0.1, False)
+        self.assertEqual(pairs.tolist(), [[0, 2]])
+
+    def test_fewer_than_two_images(self):
+        p, d, colors, brightness, gray = synthetic_arrays()
+        pairs = cd3.find_duplicate_pairs(p[:1], d[:1], colors[:1], brightness[:1], gray[:1], [[]], 0.9, 0.1, False)
+        self.assertEqual(pairs.shape, (0, 2))
+
+    def test_cpu_path_without_torch(self):
+        p, d, colors, brightness, gray = synthetic_arrays()
+        with patch.object(cd3, "torch", None), patch.object(cd3, "F", None):
+            self.assertFalse(cd3.cuda_available())
+            pairs = cd3.find_duplicate_pairs(p, d, colors, brightness, gray, [[], [], []], 0.9, 1.0, False)
+        self.assertEqual(pairs.tolist(), [[0, 1]])
+
+    def test_module_imports_when_torch_is_missing(self):
+        code = "import sys; sys.modules['torch'] = None; import checkDuplicate3 as m; print(m.torch is None)"
+        result = subprocess.run(
+            [sys.executable, "-c", code], cwd=os.path.dirname(os.path.abspath(cd3.__file__)),
+            capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "True")
+
+    @unittest.skipUnless(HAS_CUDA, "CUDA not available")
+    def test_gpu_matches_cpu_pairs(self):
+        p, d, colors, brightness, gray = synthetic_arrays()
+        tokens = [["cat"], ["dog"], ["cat"]]
+        cpu = cd3.find_duplicate_pairs(p, d, colors, brightness, gray, tokens, 0.9, 0.1, False)
+        gpu = cd3.find_duplicate_pairs(p, d, colors, brightness, gray, tokens, 0.9, 0.1, True)
+        self.assertEqual(cpu.tolist(), gpu.tolist())
 
 
 if __name__ == "__main__":
