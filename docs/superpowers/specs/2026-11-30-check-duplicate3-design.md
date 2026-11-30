@@ -15,7 +15,7 @@
 ## Đọc metadata
 
 - Hàm `read_generation_metadata(img)` nhận ảnh PIL đã mở sẵn. Hàm trả về `{"format", "positive", "negative"}`, hoặc `None` khi ảnh không có metadata sinh ảnh. Giá trị `format` là `A1111`, `ComfyUI+A1111` hoặc `ComfyUI`.
-- Có graph ComfyUI khi `img.info["prompt"]` parse được thành dict JSON và có ít nhất một node chứa `class_type`. Có text A1111 khi `img.info["parameters"]` là chuỗi không rỗng, hoặc khi EXIF `UserComment` (tag 37510) giải mã được. EXIF bắt đầu bằng `UNICODE\0` thì giải mã UTF-16 (thử BE trước, rồi LE), bắt đầu bằng `ASCII\0\0\0` thì giải mã ASCII.
+- Có graph ComfyUI khi `img.info["prompt"]` parse được thành dict JSON và có ít nhất một node chứa `class_type`. Có text A1111 khi `img.info["parameters"]` là chuỗi không rỗng, hoặc khi EXIF `UserComment` (tag 37510) giải mã được. EXIF bắt đầu bằng `UNICODE\0` thì giải mã UTF-16. Byte đầu của phần thân là `\0` thì dùng BE, còn lại dùng LE, vì giải mã sai chiều không báo lỗi mà ra chuỗi rác. EXIF bắt đầu bằng `ASCII\0\0\0` thì giải mã ASCII.
 - Có cả hai thì format là `ComfyUI+A1111` và prompt lấy từ text A1111. Chỉ có text thì là `A1111`. Chỉ có graph thì là `ComfyUI` và prompt lấy bằng cách dò graph. Chunk `workflow` không được dùng.
 - `parse_a1111(text)` trả về `(positive, negative)`.
   - Dòng tham số là dòng cuối không rỗng bắt đầu bằng một key A1111 đã biết: `Steps`, `Size`, `Seed`, `Sampler`, `CFG scale`, `Model`, `Model hash`, `Lora hashes` hoặc `Version`, theo sau là `: `. Một dòng prompt như `Appearance: ...` không được nhận nhầm là dòng tham số.
