@@ -14,11 +14,11 @@ PersonalTools/
 │   ├── moveFile.py — Gom toàn bộ ảnh từ thư mục con về thư mục gốc, tránh trùng tên.
 │   └── rename_schedule_folder.py — Đổi tên loạt thư mục theo lịch đăng tải.
 ├── manager_image/ — Công cụ sắp xếp và phân loại hình ảnh.
-│   ├── MacOS.qss — Giao diện tối ưu cho macOS.
+│   ├── 000_images_studio/ — Image Folder Studio (PyQt5): so sánh tên ảnh giữa hai cây thư mục, quản lý file, xem dung lượng. Xem README.md trong folder.
+│   ├── 010_DuplicateCheck/ — Tìm ảnh trùng theo hình và prompt (checkDuplicate3.py, bản cũ checkDuplicate2.py). Xem README.md trong folder.
+│   ├── 020_cluster/ — Gom nhóm ảnh: cluster_image.py (theo prompt, KMeans) và groupImage_baseonID.py (theo index trong tên file). Xem README.md trong folder.
+│   ├── MacOS.qss — Giao diện tối ưu cho macOS (manager_folder2.py dùng).
 │   ├── classifyNSFW.py — Phân loại ảnh an toàn/nhạy cảm bằng NudeNet.
-│   ├── cluster_image.py — Gom cụm ảnh dựa trên metadata và từ khóa.
-│   ├── groupImage_baseonID.py — Gom ảnh vào folder con theo index đọc từ tên file (format kiểu `1_2_3_4_56` hoặc `{index}` template), copy hoặc move.
-│   ├── image_folder_studio.py — So sánh tên ảnh giữa hai cây thư mục và quản lý file với PyQt5.
 │   ├── manager_folder2.py — Tổ chức thư mục ảnh theo cấu hình mạng xã hội.
 │   └── softChoice.py — Lọc ảnh có khuôn mặt và gom nhóm bằng CLIP + InsightFace.
 ├── prompt/ — Xử lý và chuẩn hoá prompt.
@@ -50,7 +50,7 @@ Mỗi thư mục con chứa script độc lập; hãy đọc phần đầu file 
 Chạy trên Windows với PyQt5 và Qt 5.15.
 
 ```powershell
-python manager_image/image_folder_studio.py
+python manager_image/000_images_studio/image_folder_studio.py
 ```
 
 - **So sánh thư mục** quét cả thư mục con và tính tỷ lệ theo hai chiều. Ảnh khớp theo tên đầy đủ gồm phần mở rộng, bỏ qua hoa/thường, được tô xanh.
