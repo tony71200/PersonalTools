@@ -333,3 +333,225 @@ def find_duplicate_pairs(p_hashes, d_hashes, colors, brightness, gray_images, to
     image_score = base[i, j] + SSIM_WEIGHT * ssim
     final = np.where(both[i, j], img_weight * image_score + meta_weight * prompt_sim[i, j], image_score)
     return candidates[final >= threshold].astype(np.int64)
+
+
+class UnionFind:
+    """Union-Find data structure to group duplicates into connected components."""
+
+    def __init__(self, elements):
+        self.parent = {el: el for el in elements}
+
+    def find(self, el):
+        root = el
+        while self.parent[root] != root:
+            root = self.parent[root]
+        while el != root:
+            self.parent[el], el = root, self.parent[el]
+        return root
+
+    def union(self, el1, el2):
+        root1, root2 = self.find(el1), self.find(el2)
+        if root1 != root2:
+            self.parent[root1] = root2
+
+
+def load_record(path):
+    """Open the image once: hashes, color, brightness, 128x128 gray and generation metadata."""
+    try:
+        with Image.open(path) as img:
+            meta = read_generation_metadata(img)
+            gray = img.convert("L")
+            phash_val = imagehash.phash(gray)
+            dhash_val = imagehash.dhash(gray)
+            avg_color = img.convert("RGB").resize((1, 1)).getpixel((0, 0))
+            avg_brightness = gray.resize((1, 1)).getpixel((0, 0))
+            gray_small = np.asarray(gray.resize(SSIM_SIZE), dtype=np.uint8)
+    except Exception as e:
+        print(f"Warning: Could not read {path}: {e}")
+        return None
+    return {
+        "path": path,
+        "phash": phash_val.hash.flatten(),
+        "dhash": dhash_val.hash.flatten(),
+        "color": avg_color,
+        "brightness": avg_brightness,
+        "gray": gray_small,
+        "meta": meta,
+    }
+
+
+def load_records(paths, workers=None):
+    """Read images in parallel threads (PIL releases the GIL while decoding)."""
+    workers = workers or os.cpu_count() or 4
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(tqdm(pool.map(load_record, paths), total=len(paths), desc="read images"))
+    return [r for r in results if r is not None]
+
+
+def detect_groups(records, threshold, img_weight, use_gpu):
+    """Return groups (lists of paths, size > 1) of duplicate images."""
+    if len(records) < 2:
+        return []
+    pairs = find_duplicate_pairs(
+        np.stack([r["phash"] for r in records]).astype(np.float32),
+        np.stack([r["dhash"] for r in records]).astype(np.float32),
+        np.array([r["color"] for r in records], dtype=np.float32),
+        np.array([r["brightness"] for r in records], dtype=np.float32),
+        np.stack([r["gray"] for r in records]),
+        [normalize_prompt(r["meta"]["positive"]) if r["meta"] else [] for r in records],
+        threshold,
+        img_weight,
+        use_gpu,
+    )
+    uf = UnionFind(range(len(records)))
+    for i, j in pairs:
+        uf.union(int(i), int(j))
+    groups = defaultdict(list)
+    for idx, record in enumerate(records):
+        groups[uf.find(idx)].append(record["path"])
+    return [paths for paths in groups.values() if len(paths) > 1]
+
+
+def describe_meta(meta):
+    if not meta:
+        return "[No Metadata]"
+    snippet = " ".join(meta["positive"].split())[:80]
+    return f"[{meta['format']}] {snippet or '(prompt not recoverable)'}"
+
+
+def scan_directory(folder_path):
+    """Recursively scan a directory for image files."""
+    image_files = []
+    for root, _, files in os.walk(folder_path):
+        for file in files:
+            if os.path.splitext(file)[1].lower() in IMAGE_EXTENSIONS:
+                image_files.append(os.path.normpath(os.path.join(root, file)))
+    return image_files
+
+
+def move_duplicate_groups(folder_path, duplicate_groups):
+    """Move duplicate files into duplicate_groups/Group_N folders."""
+    groups_dir = os.path.join(folder_path, "duplicate_groups")
+    os.makedirs(groups_dir, exist_ok=True)
+    print(f"\nMoving duplicate files into group folders inside: {groups_dir}...")
+
+    for group_idx, paths in enumerate(duplicate_groups, start=1):
+        group_dir = os.path.join(groups_dir, f"Group_{group_idx}")
+        os.makedirs(group_dir, exist_ok=True)
+        for path in paths:
+            try:
+                filename = os.path.basename(path)
+                dest_path = os.path.join(group_dir, filename)
+                base, ext = os.path.splitext(filename)
+                counter = 1
+                while os.path.exists(dest_path):
+                    dest_path = os.path.join(group_dir, f"{base}_{counter}{ext}")
+                    counter += 1
+                shutil.move(path, dest_path)
+                print(f"  Moved: {path} -> {dest_path}")
+            except Exception as e:
+                print(f"  Error moving {path}: {e}")
+
+    print("\nAll duplicate files have been organized successfully.")
+
+
+def choose_processing_device():
+    """Return True to run SSIM on the GPU. Never prompts when torch or CUDA is missing."""
+    if torch is None:
+        print("GPU check: PyTorch is not installed. Using CPU (numpy).")
+        return False
+    if not cuda_available():
+        print("GPU check: No CUDA-capable GPU detected by PyTorch. Using CPU (numpy).")
+        return False
+    print(f"GPU detected: {torch.cuda.get_device_name(0)}")
+    while True:
+        choice = input("Choose processing device: [G]PU or [C]PU (default GPU): ").strip().lower()
+        if choice in ("", "g", "gpu"):
+            print("Using GPU for SSIM.")
+            return True
+        if choice in ("c", "cpu"):
+            print("Using CPU (numpy).")
+            return False
+        print("Invalid choice. Enter G for GPU or C for CPU.")
+
+
+def ask_folder():
+    while True:
+        folder_path = input("Enter the path of the folder to scan: ").strip().strip('"')
+        if not folder_path:
+            print("Folder path cannot be empty.")
+        elif not os.path.isdir(folder_path):
+            print(f"Error: '{folder_path}' is not a valid directory.")
+        else:
+            return folder_path
+
+
+def ask_float(prompt, default):
+    raw = input(prompt).strip()
+    if raw == "":
+        return default
+    try:
+        value = float(raw)
+        if 0.0 <= value <= 1.0:
+            return value
+    except ValueError:
+        pass
+    print(f"Invalid input. Using default {default}.")
+    return default
+
+
+def print_results(folder_path, groups, meta_by_path):
+    print("\n" + "=" * 50)
+    print("RESULTS:")
+    print("=" * 50)
+    if not groups:
+        print("No duplicate files found.")
+        print(f"Folder scanned: {os.path.abspath(folder_path)}")
+        return
+    total = 0
+    for group_idx, paths in enumerate(groups, start=1):
+        print(f"\nGroup {group_idx}:")
+        for path in paths:
+            print(f"  - {path} {describe_meta(meta_by_path[path])}")
+        total += len(paths)
+    print("\n" + "-" * 50)
+    print(f"Path of folder containing duplicate files: {os.path.abspath(folder_path)}")
+    print(f"Number of duplicate groups found: {len(groups)}")
+    print(f"Total duplicate files (including original copies): {total}")
+    print(f"Number of redundant files (copies that can be deleted): {total - len(groups)}")
+    print("=" * 50)
+
+
+def main():
+    print("=== Duplicate Image and Metadata Checker 3 ===")
+    folder_path = ask_folder()
+    threshold = ask_float("Enter similarity threshold (0.0 to 1.0, default 0.9): ", 0.9)
+    img_weight = ask_float("Enter weight for image similarity (0.0 to 1.0, default 0.1): ", 0.1)
+    print(f"Metadata similarity weight set to: {1.0 - img_weight:.2f}")
+    use_gpu = choose_processing_device()
+
+    image_files = scan_directory(folder_path)
+    if not image_files:
+        print("No image files found in the specified directory.")
+        return
+    print(f"Found {len(image_files)} image files.")
+
+    t0 = time.perf_counter()
+    records = load_records(image_files)
+    print(f"[time] read images + metadata: {time.perf_counter() - t0:.2f}s ({len(records)} readable)")
+
+    t0 = time.perf_counter()
+    groups = detect_groups(records, threshold, img_weight, use_gpu)
+    print(f"[time] compare + group: {time.perf_counter() - t0:.2f}s")
+
+    print_results(folder_path, groups, {r["path"]: r["meta"] for r in records})
+    if groups:
+        move_duplicate_groups(folder_path, groups)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nStopped by user.")
+        sys.exit(1)

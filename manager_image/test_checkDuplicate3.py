@@ -2,6 +2,8 @@ import unittest
 import io
 import json
 import os
+import shutil
+import tempfile
 import subprocess
 import sys
 from unittest.mock import patch
@@ -325,6 +327,69 @@ class FindDuplicatePairsTest(unittest.TestCase):
         cpu = cd3.find_duplicate_pairs(p, d, colors, brightness, gray, tokens, 0.9, 0.1, False)
         gpu = cd3.find_duplicate_pairs(p, d, colors, brightness, gray, tokens, 0.9, 0.1, True)
         self.assertEqual(cpu.tolist(), gpu.tolist())
+
+
+def structured_image():
+    img = Image.new("RGB", (256, 256), (30, 60, 90))
+    for x in range(256):
+        for y in range(0, 256, 4):
+            img.putpixel((x, y), (x, 255 - x, 128))
+    for x in range(60, 180):
+        for y in range(80, 160):
+            img.putpixel((x, y), (250, 250, 20))
+    return img
+
+
+class LoadAndGroupTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_load_record_reads_metadata_once(self):
+        path = os.path.join(self.tmp, "a.png")
+        info = PngInfo()
+        info.add_text("parameters", SD_TEXT)
+        structured_image().save(path, pnginfo=info)
+        record = cd3.load_record(path)
+        self.assertEqual(record["meta"]["format"], "A1111")
+        self.assertEqual(record["phash"].shape, (64,))
+        self.assertEqual(record["gray"].shape, (128, 128))
+
+    def test_load_record_bad_file_returns_none(self):
+        path = os.path.join(self.tmp, "bad.png")
+        with open(path, "wb") as fh:
+            fh.write(b"not an image")
+        self.assertIsNone(cd3.load_record(path))
+
+    def test_detect_groups_finds_copy(self):
+        a = os.path.join(self.tmp, "a.png")
+        b = os.path.join(self.tmp, "b.png")
+        c = os.path.join(self.tmp, "c.png")
+        structured_image().save(a)
+        shutil.copy(a, b)
+        noise = np.random.default_rng(1).integers(0, 255, (256, 256, 3), dtype=np.uint8)
+        Image.fromarray(noise).save(c)
+        records = cd3.load_records([a, b, c], workers=2)
+        groups = cd3.detect_groups(records, 0.9, 1.0, False)
+        self.assertEqual([sorted(g) for g in groups], [sorted([a, b])])
+
+
+class CliHelpersTest(unittest.TestCase):
+    def test_describe_meta(self):
+        self.assertEqual(cd3.describe_meta(None), "[No Metadata]")
+        self.assertEqual(
+            cd3.describe_meta({"format": "ComfyUI", "positive": "", "negative": ""}),
+            "[ComfyUI] (prompt not recoverable)",
+        )
+        text = cd3.describe_meta({"format": "A1111", "positive": "a  cat\n" + "x" * 200, "negative": ""})
+        self.assertTrue(text.startswith("[A1111] a cat x"))
+        self.assertEqual(len(text), len("[A1111] ") + 80)
+
+    def test_choose_device_without_torch_does_not_prompt(self):
+        with patch.object(cd3, "torch", None), patch("builtins.input", side_effect=AssertionError("prompted")):
+            self.assertFalse(cd3.choose_processing_device())
 
 
 if __name__ == "__main__":
