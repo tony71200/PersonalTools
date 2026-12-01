@@ -285,5 +285,30 @@ class MergeTest(TempDirTest):
         self.assertEqual(sorted(p.name for p in self.g2.iterdir()), ["b.png", "b.txt"])
 
 
+class SettingsTest(TempDirTest):
+    def test_settings_path_uses_appdata(self):
+        with mock.patch.dict(os.environ, {"APPDATA": str(self.root)}):
+            self.assertEqual(ops.settings_path(), self.root / "ManagerFolder3" / "settings.json")
+
+    def test_settings_path_without_appdata(self):
+        home = {"USERPROFILE": str(self.root), "HOME": str(self.root)}
+        with mock.patch.dict(os.environ, home, clear=True):
+            self.assertEqual(ops.settings_path(), self.root / ".manager_folder3" / "settings.json")
+
+    def test_load_missing_bad_or_wrong_type_gives_empty(self):
+        path = self.root / "s.json"
+        self.assertEqual(ops.load_settings(path), {})
+        path.write_text("{oops", encoding="utf-8")
+        self.assertEqual(ops.load_settings(path), {})
+        path.write_text("[1, 2]", encoding="utf-8")
+        self.assertEqual(ops.load_settings(path), {})
+
+    def test_save_then_load(self):
+        path = self.root / "sub" / "s.json"
+        ops.save_settings({"last_base": "D:\\Ảnh"}, path)
+        self.assertEqual(ops.load_settings(path), {"last_base": "D:\\Ảnh"})
+        self.assertEqual([p.name for p in path.parent.iterdir()], ["s.json"])
+
+
 if __name__ == "__main__":
     unittest.main()

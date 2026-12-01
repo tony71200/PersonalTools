@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -269,3 +271,33 @@ def merge_folders(target: Path, sources: list[Path]) -> MergeResult:
             source.rmdir()
             result.removed.append(source)
     return result
+
+
+def settings_path() -> Path:
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        return Path(appdata) / "ManagerFolder3" / "settings.json"
+    return Path.home() / ".manager_folder3" / "settings.json"
+
+
+def load_settings(path: Path | None = None) -> dict:
+    path = path or settings_path()
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_settings(data: dict, path: Path | None = None) -> None:
+    path = Path(path or settings_path())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
