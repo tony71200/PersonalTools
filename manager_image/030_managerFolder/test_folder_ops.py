@@ -138,5 +138,79 @@ class NamingTest(TempDirTest):
                 ops.create_folder(self.root, bad)
 
 
+class TransferTest(TempDirTest):
+    def setUp(self):
+        super().setUp()
+        self.src = self.root / "Group_1"
+        self.dst = self.root / "Group_2"
+        self.dst.mkdir(parents=True)
+        make(self.src / "001.png", b"image")
+        make(self.src / "001.txt", b"prompt")
+
+    def names(self, folder):
+        return sorted(p.name for p in folder.iterdir())
+
+    def test_move_takes_companions(self):
+        report = ops.transfer([self.src / "001.png"], self.dst, "move")
+        self.assertEqual(self.names(self.dst), ["001.png", "001.txt"])
+        self.assertEqual(self.names(self.src), [])
+        self.assertEqual(len(report.done), 2)
+        self.assertEqual(report.errors, [])
+
+    def test_copy_keeps_source(self):
+        report = ops.transfer([self.src / "001.png"], self.dst, "copy")
+        self.assertEqual(self.names(self.dst), ["001.png", "001.txt"])
+        self.assertEqual(self.names(self.src), ["001.png", "001.txt"])
+        self.assertEqual(len(report.done), 2)
+
+    def test_identical_move_trashes_source(self):
+        make(self.dst / "001.png", b"image")
+        report = ops.transfer([self.src / "001.png"], self.dst, "move")
+        self.assertEqual(report.identical, [self.src / "001.png"])
+        self.assertEqual(self.trashed, [self.src / "001.png"])
+        self.assertEqual(self.names(self.dst), ["001.png", "001.txt"])
+        self.assertEqual(report.renamed, [])
+
+    def test_identical_copy_skips_without_trash(self):
+        make(self.dst / "001.png", b"image")
+        report = ops.transfer([self.src / "001.png"], self.dst, "copy")
+        self.assertEqual(report.identical, [self.src / "001.png"])
+        self.assertEqual(self.trashed, [])
+        self.assertTrue((self.src / "001.png").exists())
+
+    def test_conflict_renames_whole_group(self):
+        make(self.dst / "001.png", b"other image")
+        report = ops.transfer([self.src / "001.png"], self.dst, "move")
+        self.assertEqual(self.names(self.dst), ["001.png", "001_1.png", "001_1.txt"])
+        self.assertEqual(sorted(report.renamed), [("001.png", "001_1.png"), ("001.txt", "001_1.txt")])
+
+    def test_conflict_skips_taken_suffix(self):
+        make(self.dst / "001.png", b"other image")
+        make(self.dst / "001_1.txt", b"taken")
+        ops.transfer([self.src / "001.png"], self.dst, "move")
+        self.assertIn("001_2.png", self.names(self.dst))
+        self.assertIn("001_2.txt", self.names(self.dst))
+
+    def test_same_folder_does_nothing(self):
+        report = ops.transfer([self.src / "001.png"], self.src, "move")
+        self.assertEqual(report.done, [])
+        self.assertEqual(len(report.same_folder), 2)
+
+    def test_missing_source_is_error(self):
+        report = ops.transfer([self.src / "nope.png"], self.dst, "move")
+        self.assertEqual(len(report.errors), 1)
+        self.assertEqual(report.done, [])
+
+    def test_group_selected_twice_moves_once(self):
+        report = ops.transfer([self.src / "001.png", self.src / "001.txt"], self.dst, "move")
+        self.assertEqual(len(report.done), 2)
+        self.assertEqual(report.errors, [])
+
+    def test_trash_files_takes_companions(self):
+        count, errors = ops.trash_files([self.src / "001.png"])
+        self.assertEqual((count, errors), (2, []))
+        self.assertEqual(self.names(self.src), [])
+
+
 if __name__ == "__main__":
     unittest.main()

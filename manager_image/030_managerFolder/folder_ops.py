@@ -1,8 +1,10 @@
 """Logic không dùng widget của Manager Folder v3: sắp xếp, tên folder, chuyển file, undo, settings."""
 from __future__ import annotations
 
+import hashlib
 import os
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from PyQt5.QtCore import QFile
@@ -122,3 +124,103 @@ def create_folder(base: Path, name: str) -> Path:
         raise ValueError(f"{name} đã tồn tại.")
     folder.mkdir()
     return folder
+
+
+@dataclass
+class Report:
+    mode: str
+    dest: Path
+    done: list[tuple[Path, Path]] = field(default_factory=list)
+    renamed: list[tuple[str, str]] = field(default_factory=list)
+    identical: list[Path] = field(default_factory=list)
+    same_folder: list[Path] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+
+def _groups(files, errors: list[str]) -> list[list[Path]]:
+    """Gom file đã chọn thành nhóm (ảnh + file đi kèm), mỗi nhóm một lần."""
+    seen, groups = set(), []
+    for path in map(Path, files):
+        key = (os.path.normcase(os.path.abspath(path.parent)), path.stem)
+        if key in seen:
+            continue
+        seen.add(key)
+        if not path.is_file():
+            errors.append(f"{path}: không tồn tại.")
+            continue
+        groups.append(file_group(path))
+    return groups
+
+
+def _sha1(path: Path) -> str:
+    digest = hashlib.sha1()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def same_content(a: Path, b: Path) -> bool:
+    return a.stat().st_size == b.stat().st_size and _sha1(a) == _sha1(b)
+
+
+def _qfile_op(source: Path, target: Path, mode: str) -> tuple[bool, str]:
+    file = QFile(str(source))
+    ok = file.rename(str(target)) if mode == "move" else file.copy(str(target))
+    return ok, file.errorString()
+
+
+def transfer(files, dest: Path, mode: str) -> Report:
+    if mode not in ("move", "copy"):
+        raise ValueError(mode)
+    dest = Path(dest)
+    report = Report(mode, dest)
+    for group in _groups(files, report.errors):
+        if same_path(group[0].parent, dest):
+            report.same_folder.extend(group)
+            continue
+        pending = []
+        for source in group:
+            target = dest / source.name
+            try:
+                if target.exists() and same_content(source, target):
+                    report.identical.append(source)
+                    if mode == "move":
+                        trash(source)
+                    continue
+            except OSError as e:
+                report.errors.append(f"{source}: {e}")
+                continue
+            pending.append(source)
+
+        stem = group[0].stem
+        names = {s: s.name for s in pending}
+        if any((dest / s.name).exists() for s in pending):
+            k = 1
+            while any((dest / f"{stem}_{k}{s.suffix}").exists() for s in group):
+                k += 1
+            names = {s: f"{stem}_{k}{s.suffix}" for s in pending}
+
+        for source in pending:
+            target = dest / names[source]
+            ok, error = _qfile_op(source, target, mode)
+            if not ok:
+                report.errors.append(f"{source} → {target}: {error}")
+                continue
+            report.done.append((source, target))
+            if target.name != source.name:
+                report.renamed.append((source.name, target.name))
+    return report
+
+
+def trash_files(files) -> tuple[int, list[str]]:
+    errors: list[str] = []
+    count = 0
+    for group in _groups(files, errors):
+        for path in group:
+            try:
+                trash(path)
+                count += 1
+            except OSError as e:
+                errors.append(str(e))
+    return count, errors
