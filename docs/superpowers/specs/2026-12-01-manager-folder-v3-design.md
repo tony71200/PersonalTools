@@ -97,7 +97,7 @@ Không làm:
   - copy thì đưa các bản copy vào Thùng rác.
 - Đường dẫn gốc đã có file khác chiếm thì bỏ qua file đó và báo. Không ghi đè.
 - File bị bỏ qua vì `identical` khi move đã nằm trong Thùng rác, nên undo không khôi phục chúng. Popup undo ghi rõ điều này.
-- Split và merge cũng tạo bản ghi undo cho phần file đã move. Folder mới tạo hoặc đã đưa vào Thùng rác thì không khôi phục.
+- Split và merge cũng tạo bản ghi undo cho phần file đã move. Folder mới tạo hoặc đã đưa vào Thùng rác thì không khôi phục. Folder nguồn đã bị xoá vì rỗng sẽ được tạo lại để chứa file trả về.
 - Phím Delete **không** nằm trong undo.
 
 ## Split
@@ -151,7 +151,7 @@ Không làm:
   - Tên: chỉ hiện tên file.
 - Chọn được nhiều folder (`ExtendedSelection`).
 - Mở folder vào docker bằng double-click, hoặc kéo folder thả vào vùng docker.
-- Chuột phải lên folder: **Mở vào docker**, **Merge** (khi chọn ≥ 2), **Folder mới…**, **Đưa vào Thùng rác**.
+- Chuột phải lên folder: **Mở vào docker**, **Merge** (khi chọn ≥ 2), **Folder mới…**, **Đưa vào Thùng rác** (có hỏi xác nhận).
 - Folder trong cây nhận thả ảnh, áp dụng cùng quy tắc move/copy như docker.
 
 ### Docker ảnh (`QDockWidget`, tối đa 4)
@@ -172,11 +172,11 @@ Không làm:
 **Chế độ ảnh đơn** (`QGraphicsView`):
 - Mặc định fit theo docker.
 - Con lăn để zoom quanh con trỏ, giới hạn 5%–1600%.
-- Kéo chuột trái để pan.
+- Khi đã zoom khác fit, kéo chuột trái để pan.
 - Double-click để chuyển giữa fit và 100%.
 - Nút ◀ ▶ nổi 2 bên, kèm phím ←/→. Đến cuối danh sách thì quay về đầu.
-- Góc phải dưới có nút −, Fit, + và % zoom hiện tại.
-- Kéo ảnh đang xem sang docker khác hoặc lên cây thì chỉ chuyển ảnh đó.
+- Thanh đầu docker (bên phải) có nút −, Fit, + và % zoom hiện tại, chỉ hiện ở chế độ ảnh đơn.
+- Khi đang ở fit, kéo ảnh sang docker khác hoặc lên cây thì chuyển ảnh đó.
 
 ### Kéo thả
 
@@ -200,7 +200,9 @@ Không làm:
 - Tải bằng `QThreadPool` và `QImageReader` có `setScaledSize`, nên chỉ giải mã đúng kích thước cần.
 - Kết quả gửi về luồng giao diện bằng signal.
 - Cache trong bộ nhớ theo khóa `(đường dẫn, mtime, cỡ)`.
-- Khi trong docker đổi folder, các job của folder cũ bị bỏ qua lúc trả về, dựa vào số thế hệ của docker.
+- Chỉ ô đang được vẽ (đang nhìn thấy) mới gửi yêu cầu tải, nên đổi folder không để lại hàng đợi lớn.
+- Cache giới hạn 300 ảnh, bỏ ảnh dùng lâu nhất trước (LRU).
+- Cỡ thumbnail trong lưới được làm tròn lên bội số 100px, để khi kéo đổi kích thước docker không phải giải mã lại liên tục.
 - Ảnh hỏng hoặc không đọc được thì hiện ô xám có chữ "Không đọc được".
 
 ## Settings
