@@ -244,3 +244,28 @@ def undo(report: Report) -> list[str]:
         if not ok:
             problems.append(f"{target} → {source}: {error}")
     return problems
+
+
+@dataclass
+class MergeResult:
+    report: Report
+    removed: list[Path] = field(default_factory=list)
+    leftovers: dict[Path, list[str]] = field(default_factory=dict)
+
+
+def merge_folders(target: Path, sources: list[Path]) -> MergeResult:
+    """Chuyển mọi file của `sources` vào `target`, xóa folder nguồn đã rỗng, báo folder còn sót."""
+    sources = [s for s in sources if not same_path(s, target)]
+    files = []
+    for source in sources:
+        with os.scandir(source) as entries:
+            files += sorted((Path(e.path) for e in entries if e.is_file()), key=lambda p: natural_key(p.name))
+    result = MergeResult(transfer(files, target, "move"))
+    for source in sources:
+        rest = sorted(os.listdir(source), key=natural_key)
+        if rest:
+            result.leftovers[source] = rest
+        else:
+            source.rmdir()
+            result.removed.append(source)
+    return result

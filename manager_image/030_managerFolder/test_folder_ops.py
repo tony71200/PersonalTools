@@ -250,5 +250,40 @@ class UndoTest(TempDirTest):
         self.assertTrue((self.src / "001.png").exists())
 
 
+class MergeTest(TempDirTest):
+    def setUp(self):
+        super().setUp()
+        self.g1 = self.root / "Group_1"
+        self.g2 = self.root / "Group_2"
+        self.g3 = self.root / "Group_3"
+        make(self.g1 / "a.png", b"a")
+        make(self.g2 / "b.png", b"b")
+        make(self.g2 / "b.txt", b"prompt")
+        make(self.g3 / "c.png", b"c")
+
+    def test_merge_moves_everything_and_removes_empty(self):
+        result = ops.merge_folders(self.g1, [self.g2, self.g3])
+        self.assertEqual(sorted(p.name for p in self.g1.iterdir()), ["a.png", "b.png", "b.txt", "c.png"])
+        self.assertEqual(result.removed, [self.g2, self.g3])
+        self.assertEqual(result.leftovers, {})
+        self.assertFalse(self.g2.exists())
+
+    def test_merge_reports_leftovers(self):
+        (self.g2 / "sub").mkdir()
+        result = ops.merge_folders(self.g1, [self.g2])
+        self.assertEqual(result.leftovers, {self.g2: ["sub"]})
+        self.assertTrue(self.g2.exists())
+
+    def test_merge_ignores_target_in_sources(self):
+        result = ops.merge_folders(self.g1, [self.g1, self.g2])
+        self.assertTrue(self.g1.exists())
+        self.assertEqual(result.removed, [self.g2])
+
+    def test_undo_after_merge_restores_folder(self):
+        result = ops.merge_folders(self.g1, [self.g2])
+        self.assertEqual(ops.undo(result.report), [])
+        self.assertEqual(sorted(p.name for p in self.g2.iterdir()), ["b.png", "b.txt"])
+
+
 if __name__ == "__main__":
     unittest.main()
