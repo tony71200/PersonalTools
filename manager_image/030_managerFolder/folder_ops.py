@@ -63,3 +63,62 @@ def trash(path: Path) -> None:
     file = QFile(str(path))
     if not file.moveToTrash():
         raise OSError(f"{path}: {file.errorString()}")
+
+
+def parse_folder_name(name: str) -> tuple[str, int, int] | None:
+    """`Group_12` -> ("Group", 12, 2); `007` -> ("", 7, 3); tên không có số -> None."""
+    match = re.fullmatch(r"(.+)_(\d+)", name)
+    if match:
+        return match.group(1), int(match.group(2)), len(match.group(2))
+    if re.fullmatch(r"\d+", name):
+        return "", int(name), len(name)
+    return None
+
+
+def format_folder_name(prefix: str, number: int, width: int) -> str:
+    digits = str(number).zfill(width)
+    return f"{prefix}_{digits}" if prefix else digits
+
+
+def next_folder_name(base: Path, sample: str) -> str:
+    """Số lớn nhất + 1 trong các folder cùng tiền tố với `sample`, giữ độ rộng số của `sample`."""
+    parsed = parse_folder_name(sample)
+    prefix, width = (parsed[0], parsed[2]) if parsed else (sample, 1)
+    numbers = [
+        p[1]
+        for folder in list_subfolders(base)
+        if (p := parse_folder_name(folder.name)) and p[0] == prefix
+    ]
+    return format_folder_name(prefix, max(numbers, default=0) + 1, width)
+
+
+def merge_target(folders: list[Path]) -> Path | None:
+    numbered = [
+        (p[1], natural_key(f.name), f)
+        for f in folders
+        if (p := parse_folder_name(f.name))
+    ]
+    return min(numbered)[2] if numbered else None
+
+
+def grid_columns(width: int) -> int:
+    return max(1, min(3, width // 400))
+
+
+_BAD_CHARS = set('<>:"/\\|?*')
+
+
+def create_folder(base: Path, name: str) -> Path:
+    name = name.strip()
+    if (
+        not name
+        or name in (".", "..")
+        or name.endswith((".", " "))
+        or any(c in _BAD_CHARS or ord(c) < 32 for c in name)
+    ):
+        raise ValueError(f"Tên folder không hợp lệ: {name!r}")
+    folder = Path(base) / name
+    if os.path.lexists(folder):
+        raise ValueError(f"{name} đã tồn tại.")
+    folder.mkdir()
+    return folder

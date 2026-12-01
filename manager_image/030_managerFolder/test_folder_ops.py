@@ -95,5 +95,48 @@ class ListingTest(TempDirTest):
         self.assertTrue(ops.same_path(a, self.root / "x" / ".." / "Group_1"))
 
 
+class NamingTest(TempDirTest):
+    def test_parse_folder_name(self):
+        self.assertEqual(ops.parse_folder_name("Group_12"), ("Group", 12, 2))
+        self.assertEqual(ops.parse_folder_name("007"), ("", 7, 3))
+        self.assertEqual(ops.parse_folder_name("a_b_3"), ("a_b", 3, 1))
+        self.assertIsNone(ops.parse_folder_name("misc"))
+        self.assertIsNone(ops.parse_folder_name("_5"))
+        self.assertIsNone(ops.parse_folder_name("Group12"))
+
+    def test_format_folder_name(self):
+        self.assertEqual(ops.format_folder_name("", 8, 3), "008")
+        self.assertEqual(ops.format_folder_name("Group", 35, 1), "Group_35")
+        self.assertEqual(ops.format_folder_name("Post", 100, 2), "Post_100")
+
+    def test_next_folder_name_uses_same_prefix_and_width(self):
+        for n in range(1, 35):
+            (self.root / f"Group_{n}").mkdir()
+        for name in ("Post_07", "007", "012", "misc"):
+            (self.root / name).mkdir()
+        self.assertEqual(ops.next_folder_name(self.root, "Group_12"), "Group_35")
+        self.assertEqual(ops.next_folder_name(self.root, "Post_07"), "Post_08")
+        self.assertEqual(ops.next_folder_name(self.root, "007"), "013")
+        self.assertEqual(ops.next_folder_name(self.root, "misc"), "misc_1")
+
+    def test_merge_target_takes_smallest_number(self):
+        root = self.root
+        self.assertEqual(ops.merge_target([root / "Group_12", root / "Post_3", root / "misc"]), root / "Post_3")
+        self.assertEqual(ops.merge_target([root / "Post_3", root / "Group_3"]), root / "Group_3")
+        self.assertIsNone(ops.merge_target([root / "misc", root / "other"]))
+
+    def test_grid_columns(self):
+        cases = {300: 1, 400: 1, 799: 1, 800: 2, 1199: 2, 1200: 3, 2000: 3}
+        for width, columns in cases.items():
+            self.assertEqual(ops.grid_columns(width), columns, width)
+
+    def test_create_folder(self):
+        self.assertEqual(ops.create_folder(self.root, " Group_1 "), self.root / "Group_1")
+        self.assertTrue((self.root / "Group_1").is_dir())
+        for bad in ("Group_1", "", "a:b", "x.", "..", "a/b"):
+            with self.assertRaises(ValueError, msg=bad):
+                ops.create_folder(self.root, bad)
+
+
 if __name__ == "__main__":
     unittest.main()
