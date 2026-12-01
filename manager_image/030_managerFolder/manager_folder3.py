@@ -1,0 +1,1185 @@
+"""Manager Folder v3: cây folder, tối đa 4 docker ảnh, kéo thả move/copy, split/merge, Thùng rác, undo.
+
+Chạy: python manager_folder3.py
+"""
+from __future__ import annotations
+
+import sys
+from collections import OrderedDict
+from datetime import datetime
+from pathlib import Path
+
+from PyQt5.QtCore import QByteArray, QMimeData, QObject, QRect, QRunnable, QSize, Qt, QThreadPool, QTimer, pyqtSignal
+from PyQt5.QtGui import QColor, QDrag, QIcon, QImage, QImageReader, QPainter, QPalette, QPixmap
+from PyQt5.QtWidgets import (
+    QAbstractItemView, QAction, QApplication, QDialog, QDialogButtonBox, QDockWidget, QFileDialog, QFrame,
+    QGraphicsPixmapItem, QGraphicsScene, QGraphicsView, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListView,
+    QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSplitter,
+    QStackedWidget, QStyle, QStyledItemDelegate, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+)
+
+import folder_ops as ops
+
+APP_DIR = Path(__file__).resolve().parent
+MIME_FILES = "application/x-mf3-files"
+MIME_FOLDERS = "application/x-mf3-folders"
+MAX_DOCKS = 4
+CONFIRM_AT = 20
+GRID_GAP = 8
+TREE_THUMB = 48
+CACHE_LIMIT = 300  # ponytail: LRU theo số ảnh, đổi sang giới hạn theo byte nếu tốn RAM
+PATH_ROLE = Qt.UserRole
+KIND_ROLE = Qt.UserRole + 1
+LOADED_ROLE = Qt.UserRole + 2
+
+
+# ------------------------------ Tiện ích ------------------------------
+def make_mime(kind: str, paths) -> QMimeData:
+    mime = QMimeData()
+    mime.setData(kind, "\n".join(str(p) for p in paths).encode("utf-8"))
+    return mime
+
+
+def read_mime(mime: QMimeData, kind: str) -> list[Path]:
+    if not mime.hasFormat(kind):
+        return []
+    return [Path(s) for s in bytes(mime.data(kind)).decode("utf-8").split("\n") if s]
+
+
+def size_bucket(size: int) -> int:
+    return max(100, (size + 99) // 100 * 100)
+
+
+def broken_pixmap(size: int) -> QPixmap:
+    pix = QPixmap(size, size)
+    pix.fill(QColor("#888888"))
+    painter = QPainter(pix)
+    painter.setPen(Qt.white)
+    painter.drawText(pix.rect(), Qt.AlignCenter, "Không đọc được")
+    painter.end()
+    return pix
+
+
+def drop_mode(event) -> str:
+    return "copy" if event.keyboardModifiers() & Qt.ControlModifier else "move"
+
+
+def accept_drop(event, mode: str) -> None:
+    event.setDropAction(Qt.CopyAction if mode == "copy" else Qt.MoveAction)
+    event.accept()
+
+
+def report_details(report: ops.Report) -> str:
+    tail = " (file nguồn đã vào Thùng rác)" if report.mode == "move" else ""
+    lines = [f"Đổi tên: {old} → {new}" for old, new in report.renamed]
+    lines += [f"Trùng hệt, bỏ qua{tail}: {p.name}" for p in report.identical]
+    lines += [f"Lỗi: {e}" for e in report.errors]
+    more = f"\n… và {len(lines) - 40} dòng nữa" if len(lines) > 40 else ""
+    return "\n".join(lines[:40]) + more
+
+
+# ------------------------------ Tải thumbnail ở nền ------------------------------
+class _LoadSignals(QObject):
+    done = pyqtSignal(object, QImage)
+
+
+class _LoadJob(QRunnable):
+    def __init__(self, key, signals: _LoadSignals):
+        super().__init__()
+        self.key, self.signals = key, signals
+
+    def run(self):
+        path, _mtime, size = self.key
+        reader = QImageReader(path)
+        reader.setAutoTransform(True)
+        full = reader.size()
+        if full.isValid():
+            full.scale(size, size, Qt.KeepAspectRatio)
+            reader.setScaledSize(full)
+        self.signals.done.emit(self.key, reader.read())
+
+
+class ThumbLoader(QObject):
+    """get() trả pixmap nếu đã có trong cache, nếu chưa thì xếp job tải và trả None; tải xong thì phát ready(path, size)."""
+
+    ready = pyqtSignal(str, int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._cache: OrderedDict = OrderedDict()
+        self._pending: set = set()
+        self._signals = _LoadSignals()
+        self._signals.done.connect(self._on_done)
+
+    def get(self, path: Path, size: int) -> QPixmap | None:
+        try:
+            mtime = path.stat().st_mtime_ns
+        except OSError:
+            return None
+        key = (str(path), mtime, size)
+        pix = self._cache.get(key)
+        if pix is not None:
+            self._cache.move_to_end(key)
+            return pix
+        if key not in self._pending:
+            self._pending.add(key)
+            QThreadPool.globalInstance().start(_LoadJob(key, self._signals))
+        return None
+
+    def _on_done(self, key, image: QImage):
+        self._pending.discard(key)
+        self._cache[key] = QPixmap.fromImage(image) if not image.isNull() else broken_pixmap(key[2])
+        while len(self._cache) > CACHE_LIMIT:
+            self._cache.popitem(last=False)
+        self.ready.emit(key[0], key[2])
+
+
+# ------------------------------ Cây folder ------------------------------
+class FolderTree(QTreeWidget):
+    def __init__(self, win: "MainWindow"):
+        super().__init__()
+        self.win = win
+        self.thumb_mode = True
+        self._thumb_items: dict[str, list[QTreeWidgetItem]] = {}
+        self.setHeaderLabels(["Tên", "#Ảnh"])
+        self.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.viewport().setAcceptDrops(True)
+        self.setDropIndicatorShown(False)
+        self.setDragDropMode(QAbstractItemView.DragDrop)
+        self.setIconSize(QSize(TREE_THUMB, TREE_THUMB))
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._menu)
+        self.itemExpanded.connect(self._load_children)
+        self.itemDoubleClicked.connect(self._double_clicked)
+        win.loader.ready.connect(self._thumb_ready)
+
+    def populate(self):
+        self.clear()
+        self._thumb_items.clear()
+        if self.win.base is None:
+            return
+        for folder in ops.list_subfolders(self.win.base):
+            item = QTreeWidgetItem([folder.name, str(ops.count_images(folder))])
+            item.setData(0, PATH_ROLE, str(folder))
+            item.setData(0, KIND_ROLE, "folder")
+            item.setChildIndicatorPolicy(QTreeWidgetItem.ShowIndicator)
+            item.setTextAlignment(1, Qt.AlignRight | Qt.AlignVCenter)
+            self.addTopLevelItem(item)
+        self.resizeColumnToContents(0)
+
+    def refresh(self):
+        tops = [self.topLevelItem(i) for i in range(self.topLevelItemCount())]
+        expanded = {item.data(0, PATH_ROLE) for item in tops if item.isExpanded()}
+        self.populate()
+        for i in range(self.topLevelItemCount()):
+            item = self.topLevelItem(i)
+            if item.data(0, PATH_ROLE) in expanded:
+                item.setExpanded(True)
+
+    def set_thumb_mode(self, on: bool):
+        self.thumb_mode = on
+        self.setIconSize(QSize(TREE_THUMB, TREE_THUMB) if on else QSize(16, 16))
+        for i in range(self.topLevelItemCount()):
+            folder = self.topLevelItem(i)
+            for j in range(folder.childCount()):
+                self._apply_icon(folder.child(j))
+
+    def _load_children(self, item: QTreeWidgetItem):
+        if item.data(0, KIND_ROLE) != "folder" or item.data(0, LOADED_ROLE):
+            return
+        item.setData(0, LOADED_ROLE, True)
+        for path in ops.list_images(Path(item.data(0, PATH_ROLE))):
+            child = QTreeWidgetItem([path.name])
+            child.setData(0, PATH_ROLE, str(path))
+            child.setData(0, KIND_ROLE, "image")
+            child.setToolTip(0, path.name)
+            item.addChild(child)
+            self._thumb_items.setdefault(str(path), []).append(child)
+            self._apply_icon(child)
+
+    def _apply_icon(self, child: QTreeWidgetItem):
+        if not self.thumb_mode:
+            child.setIcon(0, QIcon())
+            return
+        pix = self.win.loader.get(Path(child.data(0, PATH_ROLE)), TREE_THUMB)
+        child.setIcon(0, QIcon(pix) if pix is not None else QIcon())
+
+    def _thumb_ready(self, path: str, size: int):
+        if size == TREE_THUMB and self.thumb_mode:
+            for child in self._thumb_items.get(path, []):
+                self._apply_icon(child)
+
+    def selected_folders(self) -> list[Path]:
+        return [Path(i.data(0, PATH_ROLE)) for i in self.selectedItems() if i.data(0, KIND_ROLE) == "folder"]
+
+    def selected_images(self) -> list[Path]:
+        return [Path(i.data(0, PATH_ROLE)) for i in self.selectedItems() if i.data(0, KIND_ROLE) == "image"]
+
+    def _double_clicked(self, item: QTreeWidgetItem, _column: int):
+        path = Path(item.data(0, PATH_ROLE))
+        if item.data(0, KIND_ROLE) == "folder":
+            self.win.open_folder(path)
+        else:
+            pane = self.win.open_folder(path.parent).pane
+            if path in pane.paths:
+                pane.show_single(pane.paths.index(path))
+
+    def _menu(self, pos):
+        item = self.itemAt(pos)
+        if item is None:
+            return
+        menu = QMenu(self)
+        if item.data(0, KIND_ROLE) == "folder":
+            folders = self.selected_folders() or [Path(item.data(0, PATH_ROLE))]
+            menu.addAction("Mở vào docker", lambda: [self.win.open_folder(f) for f in folders[:MAX_DOCKS]])
+            if len(folders) >= 2:
+                menu.addAction(f"Merge {len(folders)} folder", lambda: self.win.merge(folders))
+            menu.addAction("Folder mới…", self.win.new_folder)
+            menu.addSeparator()
+            menu.addAction("Đưa vào Thùng rác", lambda: self.win.trash_folders(folders))
+        else:
+            images = self.selected_images()
+            menu.addAction("Copy tới…", lambda: self.win.ask_transfer(images, "copy"))
+            menu.addAction("Move tới…", lambda: self.win.ask_transfer(images, "move"))
+            menu.addSeparator()
+            menu.addAction("Đưa vào Thùng rác", lambda: self.win.delete_paths(images))
+        menu.exec_(self.viewport().mapToGlobal(pos))
+
+    # --- kéo thả ---
+    def startDrag(self, _actions):
+        images = self.selected_images()
+        mime = make_mime(MIME_FILES, images) if images else make_mime(MIME_FOLDERS, self.selected_folders())
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        drag.exec_(Qt.CopyAction | Qt.MoveAction, Qt.MoveAction)
+
+    def _drop_folder(self, event) -> Path | None:
+        item = self.itemAt(event.pos())
+        if item is None:
+            return None
+        if item.data(0, KIND_ROLE) == "image":
+            item = item.parent()
+        return Path(item.data(0, PATH_ROLE))
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasFormat(MIME_FILES):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        paths = read_mime(event.mimeData(), MIME_FILES)
+        folder = self._drop_folder(event)
+        if not paths or folder is None or all(ops.same_path(p.parent, folder) for p in paths):
+            event.ignore()
+            return
+        mode = drop_mode(event)
+        accept_drop(event, mode)
+        self.win.show_drag_hint(paths, folder, mode)
+
+    def dropEvent(self, event):
+        paths = read_mime(event.mimeData(), MIME_FILES)
+        folder = self._drop_folder(event)
+        if not paths or folder is None:
+            event.ignore()
+            return
+        mode = drop_mode(event)
+        accept_drop(event, mode)
+        QTimer.singleShot(0, lambda: self.win.request_transfer(paths, folder, mode))
+
+
+# ------------------------------ Docker ảnh ------------------------------
+class GridDelegate(QStyledItemDelegate):
+    def __init__(self, view: "GridView"):
+        super().__init__(view)
+        self.view = view
+
+    def sizeHint(self, option, index):
+        return self.view.gridSize()
+
+    def paint(self, painter, option, index):
+        painter.save()
+        selected = bool(option.state & QStyle.State_Selected)
+        if selected:
+            painter.fillRect(option.rect, option.palette.highlight())
+        half = GRID_GAP // 2
+        box = option.rect.adjusted(half, half, -half, -half)
+        text_h = option.fontMetrics.height() + 4
+        img_rect = QRect(box.x(), box.y(), box.width(), box.height() - text_h)
+        pix = self.view.pane.win.loader.get(Path(index.data(PATH_ROLE)), size_bucket(img_rect.width()))
+        if pix is None:
+            painter.fillRect(img_rect, option.palette.alternateBase())
+        else:
+            scaled = pix.scaled(img_rect.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            painter.drawPixmap(
+                img_rect.x() + (img_rect.width() - scaled.width()) // 2,
+                img_rect.y() + (img_rect.height() - scaled.height()) // 2,
+                scaled,
+            )
+        name = option.fontMetrics.elidedText(index.data(Qt.DisplayRole) or "", Qt.ElideMiddle, box.width())
+        painter.setPen(option.palette.color(QPalette.HighlightedText if selected else QPalette.Text))
+        painter.drawText(QRect(box.x(), img_rect.bottom() + 2, box.width(), text_h), Qt.AlignHCenter | Qt.AlignTop, name)
+        painter.restore()
+
+
+class GridView(QListWidget):
+    def __init__(self, pane: "FolderPane"):
+        super().__init__(pane)
+        self.pane = pane
+        self.setViewMode(QListView.IconMode)
+        self.setResizeMode(QListView.Adjust)
+        self.setMovement(QListView.Static)
+        self.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.setUniformItemSizes(True)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)  # bề ngang không nhảy khi thanh cuộn hiện/ẩn
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.viewport().setAcceptDrops(True)
+        self.setDropIndicatorShown(False)
+        self.setDragDropMode(QAbstractItemView.DragDrop)
+        self.setItemDelegate(GridDelegate(self))
+        self.itemDoubleClicked.connect(self._open_single)
+        pane.win.loader.ready.connect(self._on_thumb)
+        self._relayout()
+
+    def _open_single(self, item):
+        self.pane.show_single(self.row(item))
+
+    def _on_thumb(self, _path, _size):
+        self.viewport().update()
+
+    def _relayout(self):
+        width = self.viewport().width()
+        cell = max(100, width // ops.grid_columns(width))
+        text_h = self.fontMetrics().height() + 4
+        self.setGridSize(QSize(cell, cell + text_h))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._relayout()
+
+    def startDrag(self, _actions):
+        self.pane.start_drag(self.pane.selected_paths())
+
+    def dragEnterEvent(self, event):
+        self.pane.drag_event(event)
+
+    def dragMoveEvent(self, event):
+        self.pane.drag_event(event)
+
+    def dragLeaveEvent(self, _event):
+        self.pane.set_highlight(False)
+
+    def dropEvent(self, event):
+        self.pane.drag_event(event, drop=True)
+
+    def contextMenuEvent(self, event):
+        self.pane.show_menu(event.globalPos())
+
+
+class SingleView(QGraphicsView):
+    zoomChanged = pyqtSignal(int)
+
+    def __init__(self, pane: "FolderPane"):
+        super().__init__(pane)
+        self.pane = pane
+        self.setScene(QGraphicsScene(self))
+        self.item = QGraphicsPixmapItem()
+        self.item.setTransformationMode(Qt.SmoothTransformation)
+        self.scene().addItem(self.item)
+        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
+        self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setAcceptDrops(True)
+        self.viewport().setAcceptDrops(True)
+        self._fit = True
+        self._press = None
+        self.btn_prev = self._nav_button("◀", -1)
+        self.btn_next = self._nav_button("▶", 1)
+
+    def _nav_button(self, text: str, step: int) -> QToolButton:
+        button = QToolButton(self)
+        button.setText(text)
+        button.setFixedSize(36, 36)
+        button.setFocusPolicy(Qt.NoFocus)
+        button.setStyleSheet("QToolButton{background:rgba(0,0,0,40%);color:white;border-radius:18px;}")
+        button.clicked.connect(lambda: self.pane.step(step))
+        return button
+
+    def set_image(self, path: Path):
+        reader = QImageReader(str(path))
+        reader.setAutoTransform(True)
+        image = reader.read()
+        pix = QPixmap.fromImage(image) if not image.isNull() else broken_pixmap(400)
+        self.item.setPixmap(pix)
+        self.scene().setSceneRect(self.item.boundingRect())
+        self.fit()
+
+    def zoom(self) -> int:
+        return round(self.transform().m11() * 100)
+
+    def fit(self):
+        self._fit = True
+        self.setDragMode(QGraphicsView.NoDrag)
+        if not self.item.pixmap().isNull():
+            self.fitInView(self.item, Qt.KeepAspectRatio)
+        self.zoomChanged.emit(self.zoom())
+
+    def zoom_by(self, factor: float):
+        current = self.transform().m11()
+        target = min(16.0, max(0.05, current * factor))
+        self._fit = False
+        self.setDragMode(QGraphicsView.ScrollHandDrag)
+        self.scale(target / current, target / current)
+        self.zoomChanged.emit(self.zoom())
+
+    def actual_size(self):
+        self._fit = False
+        self.setDragMode(QGraphicsView.ScrollHandDrag)
+        self.resetTransform()
+        self.zoomChanged.emit(100)
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y()
+        if delta == 0:
+            return super().wheelEvent(event)
+        self.zoom_by(1.25 if delta > 0 else 0.8)
+        event.accept()
+
+    def mouseDoubleClickEvent(self, _event):
+        if self._fit:
+            self.actual_size()
+        else:
+            self.fit()
+
+    def mousePressEvent(self, event):
+        self._press = event.pos() if self._fit and event.button() == Qt.LeftButton else None
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        # Ở fit thì kéo chuột là kéo ảnh sang nơi khác; khi đã zoom thì ScrollHandDrag lo phần pan.
+        if self._press is not None and (event.pos() - self._press).manhattanLength() >= QApplication.startDragDistance():
+            self._press = None
+            current = self.pane.current_path()
+            if current:
+                self.pane.start_drag([current])
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._press = None
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Left, Qt.Key_Right):
+            self.pane.step(-1 if event.key() == Qt.Key_Left else 1)
+            return
+        super().keyPressEvent(event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._fit:
+            self.fit()
+        y = (self.height() - 36) // 2
+        self.btn_prev.move(8, y)
+        self.btn_next.move(self.width() - 44, y)
+
+    def dragEnterEvent(self, event):
+        self.pane.drag_event(event)
+
+    def dragMoveEvent(self, event):
+        self.pane.drag_event(event)
+
+    def dragLeaveEvent(self, _event):
+        self.pane.set_highlight(False)
+
+    def dropEvent(self, event):
+        self.pane.drag_event(event, drop=True)
+
+    def contextMenuEvent(self, event):
+        self.pane.show_menu(event.globalPos())
+
+
+class FolderPane(QFrame):
+    """Nội dung một docker: 1 folder, chuyển qua lại giữa lưới và ảnh đơn."""
+
+    def __init__(self, win: "MainWindow", dock: "ImageDock"):
+        super().__init__(dock)
+        self.win, self.dock = win, dock
+        self.folder: Path | None = None
+        self.paths: list[Path] = []
+        self.index = -1
+        self._highlight = False
+        self.setObjectName("pane")
+
+        self.btn_mode = QToolButton()
+        self.btn_mode.clicked.connect(self.toggle_mode)
+        self.lbl_info = QLabel()
+        self.btn_out = QToolButton(text="−")
+        self.btn_fit = QToolButton(text="Fit")
+        self.btn_in = QToolButton(text="+")
+        self.lbl_zoom = QLabel()
+        self.grid = GridView(self)
+        self.single = SingleView(self)
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.grid)
+        self.stack.addWidget(self.single)
+        self.btn_out.clicked.connect(lambda: self.single.zoom_by(0.8))
+        self.btn_in.clicked.connect(lambda: self.single.zoom_by(1.25))
+        self.btn_fit.clicked.connect(self.single.fit)
+        self.single.zoomChanged.connect(lambda z: self.lbl_zoom.setText(f"{z}%"))
+
+        header = QHBoxLayout()
+        header.addWidget(self.btn_mode)
+        header.addWidget(self.lbl_info, 1)
+        for widget in (self.btn_out, self.btn_fit, self.btn_in, self.lbl_zoom):
+            header.addWidget(widget)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.addLayout(header)
+        layout.addWidget(self.stack, 1)
+        self._update_header()
+
+    # --- dữ liệu ---
+    def set_folder(self, folder: Path):
+        self.folder = folder
+        self.index = 0
+        self.grid.clear()
+        self.reload()
+
+    def reload(self):
+        keep = self.current_path()
+        selected = {str(p) for p in self.selected_grid_paths()}
+        self.paths = ops.list_images(self.folder) if self.folder and self.folder.is_dir() else []
+        self.grid.clear()
+        for path in self.paths:
+            item = QListWidgetItem(path.name)
+            item.setData(PATH_ROLE, str(path))
+            item.setToolTip(path.name)
+            self.grid.addItem(item)
+            item.setSelected(str(path) in selected)
+        if keep in self.paths:
+            self.index = self.paths.index(keep)
+        else:
+            self.index = max(0, min(self.index, len(self.paths) - 1)) if self.paths else -1
+        name = self.folder.name if self.folder else ""
+        self.dock.setWindowTitle(f"{name} · {len(self.paths)} ảnh")
+        if self.is_single():
+            if self.paths:
+                self.show_current()
+            else:
+                self.show_grid()
+        self._update_header()
+
+    def is_single(self) -> bool:
+        return self.stack.currentWidget() is self.single
+
+    def current_path(self) -> Path | None:
+        return self.paths[self.index] if 0 <= self.index < len(self.paths) else None
+
+    def selected_grid_paths(self) -> list[Path]:
+        return [Path(i.data(PATH_ROLE)) for i in sorted(self.grid.selectedItems(), key=self.grid.row)]
+
+    def selected_paths(self) -> list[Path]:
+        if self.is_single():
+            current = self.current_path()
+            return [current] if current else []
+        return self.selected_grid_paths()
+
+    # --- chế độ xem ---
+    def show_current(self):
+        path = self.current_path()
+        if path:
+            self.single.set_image(path)
+        self._update_header()
+
+    def show_single(self, index: int | None = None):
+        if not self.paths:
+            return
+        if index is not None:
+            self.index = index
+        self.stack.setCurrentWidget(self.single)
+        self.show_current()
+        self.single.setFocus()
+
+    def show_grid(self):
+        self.stack.setCurrentWidget(self.grid)
+        if self.current_path():
+            self.grid.setCurrentRow(self.index)
+        self.grid.setFocus()
+        self._update_header()
+
+    def toggle_mode(self):
+        if self.is_single():
+            self.show_grid()
+        else:
+            row = self.grid.currentRow()
+            self.show_single(row if row >= 0 else None)
+
+    def step(self, delta: int):
+        if self.paths:
+            self.index = (self.index + delta) % len(self.paths)
+            self.show_current()
+
+    def _update_header(self):
+        single = self.is_single()
+        self.btn_mode.setText("Lưới" if single else "Ảnh đơn")
+        for widget in (self.btn_out, self.btn_fit, self.btn_in, self.lbl_zoom):
+            widget.setVisible(single)
+        current = self.current_path()
+        if single and current:
+            self.lbl_info.setText(f"{self.index + 1}/{len(self.paths)} · {current.name}")
+        else:
+            self.lbl_info.setText(f"{len(self.paths)} ảnh")
+
+    # --- kéo thả và menu ---
+    def start_drag(self, paths: list[Path]):
+        if not paths:
+            return
+        drag = QDrag(self)
+        drag.setMimeData(make_mime(MIME_FILES, paths))
+        drag.exec_(Qt.CopyAction | Qt.MoveAction, Qt.MoveAction)
+
+    def drag_event(self, event, drop: bool = False):
+        paths = read_mime(event.mimeData(), MIME_FILES)
+        if not paths or self.folder is None or all(ops.same_path(p.parent, self.folder) for p in paths):
+            event.ignore()  # để DockHost nhận folder kéo từ cây
+            return
+        mode = drop_mode(event)
+        accept_drop(event, mode)
+        if drop:
+            self.set_highlight(False)
+            folder = self.folder
+            QTimer.singleShot(0, lambda: self.win.request_transfer(paths, folder, mode))
+        else:
+            self.set_highlight(True)
+            self.win.show_drag_hint(paths, self.folder, mode)
+
+    def set_highlight(self, on: bool):
+        if on != self._highlight:
+            self._highlight = on
+            self.setStyleSheet("#pane{border:2px solid #2f80ed;}" if on else "")
+
+    def show_menu(self, global_pos):
+        paths = self.selected_paths()
+        if not paths:
+            return
+        self.win.set_active(self.dock)
+        menu = QMenu(self)
+        menu.addAction("Copy tới…", lambda: self.win.ask_transfer(paths, "copy"))
+        menu.addAction("Move tới…", lambda: self.win.ask_transfer(paths, "move"))
+        menu.addAction("Tách ra folder mới…", lambda: self.win.split(self))
+        menu.addSeparator()
+        menu.addAction("Đưa vào Thùng rác", lambda: self.win.delete_paths(paths))
+        menu.exec_(global_pos)
+
+
+class ImageDock(QDockWidget):
+    closed = pyqtSignal(object)
+
+    def __init__(self, win: "MainWindow"):
+        super().__init__(win.host)
+        self.setObjectName(f"dock_{id(self)}")
+        self.setFeatures(
+            QDockWidget.DockWidgetClosable | QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable
+        )
+        self.pane = FolderPane(win, self)
+        self.setWidget(self.pane)
+
+    def closeEvent(self, event):
+        super().closeEvent(event)
+        self.closed.emit(self)
+
+
+class DockHost(QMainWindow):
+    """QMainWindow con chứa các docker ảnh; nhận folder kéo từ cây để mở."""
+
+    def __init__(self, win: "MainWindow"):
+        super().__init__()
+        self.win = win
+        self.setWindowFlags(Qt.Widget)
+        self.setDockNestingEnabled(True)
+        self.placeholder = QLabel("Kéo folder vào đây\nhoặc double-click trong cây")
+        self.placeholder.setAlignment(Qt.AlignCenter)
+        self.setCentralWidget(self.placeholder)
+        self.setAcceptDrops(True)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasFormat(MIME_FOLDERS):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        self.dragEnterEvent(event)
+
+    def dropEvent(self, event):
+        folders = read_mime(event.mimeData(), MIME_FOLDERS)
+        if not folders:
+            event.ignore()
+            return
+        event.acceptProposedAction()
+        QTimer.singleShot(0, lambda: [self.win.open_folder(f) for f in folders[:MAX_DOCKS]])
+
+
+# ------------------------------ Dialog ------------------------------
+class NameDialog(QDialog):
+    """Hỏi tên folder mới; để trống thì dùng tên gợi ý; tạo luôn folder khi bấm OK."""
+
+    def __init__(self, parent, base: Path, default: str, title: str):
+        super().__init__(parent)
+        self.base, self.default = base, default
+        self.folder: Path | None = None
+        self.setWindowTitle(title)
+        self.edit = QLineEdit(default)
+        self.edit.selectAll()
+        self.error = QLabel()
+        self.error.setStyleSheet("color:#c62828")
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(f"Tên folder (để trống = {default}):"))
+        layout.addWidget(self.edit)
+        layout.addWidget(self.error)
+        layout.addWidget(buttons)
+
+    def accept(self):
+        name = self.edit.text().strip() or self.default
+        try:
+            self.folder = ops.create_folder(self.base, name)
+        except (ValueError, OSError) as e:
+            self.error.setText(str(e))
+            return
+        super().accept()
+
+
+class TransferDialog(QDialog):
+    def __init__(self, win: "MainWindow", paths: list[Path], source: Path, mode: str):
+        super().__init__(win)
+        self.win, self.source, self.mode = win, source, mode
+        self.dest: Path | None = None
+        self._browsed: Path | None = None
+        count = sum(ops.is_image(p) for p in paths) or len(paths)
+        self.setWindowTitle(f"Chuyển {count} ảnh từ {source.name} tới…")
+        self.counts = {f: ops.count_images(f) for f in ops.list_subfolders(win.base)}
+
+        self.filter = QLineEdit()
+        self.filter.setPlaceholderText("Lọc theo tên")
+        self.filter.textChanged.connect(self._fill)
+        self.list = QListWidget()
+        self.list.itemDoubleClicked.connect(lambda _item: self._finish(self.mode))
+        self.error = QLabel()
+        self.error.setStyleSheet("color:#c62828")
+        new_button = QPushButton("Folder mới…")
+        new_button.clicked.connect(self._new_folder)
+        browse = QPushButton("Browse…")
+        browse.clicked.connect(self._browse)
+        copy_button = QPushButton("Copy")
+        copy_button.clicked.connect(lambda: self._finish("copy"))
+        move_button = QPushButton("Move")
+        move_button.clicked.connect(lambda: self._finish("move"))
+        (copy_button if mode == "copy" else move_button).setDefault(True)
+
+        row = QHBoxLayout()
+        row.addWidget(new_button)
+        row.addWidget(browse)
+        row.addStretch(1)
+        row.addWidget(copy_button)
+        row.addWidget(move_button)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.filter)
+        layout.addWidget(self.list, 1)
+        layout.addWidget(self.error)
+        layout.addLayout(row)
+        self.resize(420, 480)
+        self._fill()
+
+    def _fill(self):
+        text = self.filter.text().lower()
+        self.list.clear()
+        for folder, count in self.counts.items():
+            if text not in folder.name.lower():
+                continue
+            is_source = ops.same_path(folder, self.source)
+            item = QListWidgetItem(f"{folder.name}  ({count})" + ("  — nguồn" if is_source else ""))
+            item.setData(PATH_ROLE, str(folder))
+            if is_source:
+                item.setFlags(Qt.NoItemFlags)
+            self.list.addItem(item)
+
+    def _new_folder(self):
+        dialog = NameDialog(self, self.win.base, ops.next_folder_name(self.win.base, self.source.name), "Folder mới")
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        self.counts[dialog.folder] = 0
+        self.counts = dict(sorted(self.counts.items(), key=lambda kv: ops.natural_key(kv[0].name)))
+        self.filter.clear()
+        self._fill()
+        for i in range(self.list.count()):
+            if ops.same_path(Path(self.list.item(i).data(PATH_ROLE)), dialog.folder):
+                self.list.setCurrentRow(i)
+
+    def _browse(self):
+        chosen = QFileDialog.getExistingDirectory(self, "Chọn folder đích", str(self.win.base))
+        if chosen:
+            self._browsed = Path(chosen)
+            self.list.clearSelection()
+            self.error.setText(f"Đích: {chosen}")
+
+    def _finish(self, mode: str):
+        item = self.list.currentItem()
+        dest = Path(item.data(PATH_ROLE)) if item is not None and item.isSelected() else self._browsed
+        if dest is None:
+            self.error.setText("Chọn folder đích trước.")
+            return
+        if ops.same_path(dest, self.source):
+            self.error.setText("Nguồn và đích là một folder.")
+            return
+        self.dest, self.mode = dest, mode
+        self.accept()
+
+
+# ------------------------------ Cửa sổ chính ------------------------------
+class MainWindow(QMainWindow):
+    def __init__(self, settings_file: Path | None = None):
+        super().__init__()
+        self.setWindowTitle("Manager Folder v3")
+        self.resize(1400, 900)
+        self.settings_file = settings_file or ops.settings_path()
+        self.settings = ops.load_settings(self.settings_file)
+        self.base: Path | None = None
+        self.loader = ThumbLoader(self)
+        self.docks: list[ImageDock] = []
+        self.active: ImageDock | None = None
+        self.undo_stack: list[ops.Report] = []
+
+        self.tree = FolderTree(self)
+        self.host = DockHost(self)
+        self.btn_thumb = QPushButton("Thumb")
+        self.btn_names = QPushButton("Tên")
+        for button in (self.btn_thumb, self.btn_names):
+            button.setCheckable(True)
+        self.btn_thumb.setChecked(True)
+        self.btn_thumb.clicked.connect(lambda: self._set_tree_mode(True))
+        self.btn_names.clicked.connect(lambda: self._set_tree_mode(False))
+        modes = QHBoxLayout()
+        modes.addWidget(self.btn_thumb)
+        modes.addWidget(self.btn_names)
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.addLayout(modes)
+        left_layout.addWidget(self.tree, 1)
+        splitter = QSplitter()
+        splitter.addWidget(left)
+        splitter.addWidget(self.host)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([300, 1100])
+        self.setCentralWidget(splitter)
+
+        self.log_view = QPlainTextEdit()
+        self.log_view.setReadOnly(True)
+        self.log_dock = QDockWidget("Log", self)
+        self.log_dock.setObjectName("log")
+        self.log_dock.setWidget(self.log_view)
+        self.addDockWidget(Qt.BottomDockWidgetArea, self.log_dock)
+
+        toolbar = self.addToolBar("Chính")
+        toolbar.setObjectName("main_toolbar")
+        toolbar.setMovable(False)
+        toolbar.addAction("Chọn folder chính…", self.pick_base)
+        self.lbl_base = QLabel("  (chưa chọn folder chính)  ")
+        toolbar.addWidget(self.lbl_base)
+        self._action(toolbar, "Làm mới", "F5", self.refresh_all)
+        self._action(toolbar, "Undo", "Ctrl+Z", self.undo_last)
+        self._action(None, "Tách ra folder mới", "Ctrl+N", self._split_active)
+        self._action(None, "Đưa vào Thùng rác", "Delete", self.delete_selected)
+
+        QApplication.instance().focusChanged.connect(self._focus_changed)
+        geometry = self.settings.get("geometry")
+        if isinstance(geometry, str):
+            self.restoreGeometry(QByteArray.fromBase64(geometry.encode("ascii")))
+        last = self.settings.get("last_base")
+        if isinstance(last, str) and Path(last).is_dir():
+            self.set_base(Path(last))
+
+    def _action(self, toolbar, text: str, shortcut: str, slot) -> QAction:
+        action = QAction(text, self)
+        action.setShortcut(shortcut)
+        action.triggered.connect(slot)
+        self.addAction(action)
+        if toolbar is not None:
+            toolbar.addAction(action)
+        return action
+
+    # --- log, trạng thái, settings ---
+    def log(self, text: str):
+        self.log_view.appendPlainText(f"[{datetime.now():%H:%M:%S}] {text}")
+
+    def say(self, text: str):
+        self.statusBar().showMessage(text, 8000)
+        self.log(text)
+
+    def show_drag_hint(self, paths: list[Path], dest: Path, mode: str):
+        count = sum(ops.is_image(p) for p in paths) or len(paths)
+        verb = "Copy" if mode == "copy" else "Move"
+        extra = "" if mode == "copy" else " · Ctrl = Copy"
+        self.statusBar().showMessage(f"{verb} {count} ảnh → {dest.name}{extra}")
+
+    def _save_settings(self):
+        try:
+            ops.save_settings(self.settings, self.settings_file)
+        except OSError as e:
+            self.log(f"Không lưu được settings: {e}")
+
+    def closeEvent(self, event):
+        self.settings["geometry"] = bytes(self.saveGeometry().toBase64()).decode("ascii")
+        self._save_settings()
+        super().closeEvent(event)
+
+    # --- folder chính, cây, docker ---
+    def pick_base(self):
+        last = self.settings.get("last_base")
+        start = Path(last) if isinstance(last, str) and Path(last).is_dir() else APP_DIR
+        chosen = QFileDialog.getExistingDirectory(self, "Chọn folder chính", str(start))
+        if chosen:
+            self.set_base(Path(chosen))
+
+    def set_base(self, folder: Path):
+        self.base = folder
+        self.lbl_base.setText(f"  {folder}  ")
+        for dock in list(self.docks):
+            dock.close()
+        self.tree.populate()
+        self.settings["last_base"] = str(folder)
+        self._save_settings()
+
+    def _set_tree_mode(self, thumbs: bool):
+        self.btn_thumb.setChecked(thumbs)
+        self.btn_names.setChecked(not thumbs)
+        self.tree.set_thumb_mode(thumbs)
+
+    def _focus_changed(self, _old, new):
+        while new is not None:
+            if isinstance(new, ImageDock):
+                self.set_active(new)
+                return
+            new = new.parentWidget()
+
+    def set_active(self, dock: ImageDock):
+        self.active = dock
+
+    def open_folder(self, folder: Path) -> ImageDock:
+        for dock in self.docks:
+            if dock.pane.folder is not None and ops.same_path(dock.pane.folder, folder):
+                dock.show()
+                dock.raise_()
+                self.set_active(dock)
+                return dock
+        if len(self.docks) >= MAX_DOCKS:
+            dock = self.active if self.active in self.docks else self.docks[-1]
+            dock.pane.set_folder(folder)
+            dock.raise_()
+            return dock
+        dock = ImageDock(self)
+        dock.closed.connect(self._dock_closed)
+        anchor = {1: (0, Qt.Horizontal), 2: (0, Qt.Vertical), 3: (1, Qt.Vertical)}.get(len(self.docks))
+        if anchor and not self.docks[anchor[0]].isFloating():
+            self.host.splitDockWidget(self.docks[anchor[0]], dock, anchor[1])
+        else:
+            self.host.addDockWidget(Qt.RightDockWidgetArea, dock)
+        self.docks.append(dock)
+        self.host.placeholder.hide()
+        dock.pane.set_folder(folder)
+        self.set_active(dock)
+        return dock
+
+    def _dock_closed(self, dock: ImageDock):
+        if dock in self.docks:
+            self.docks.remove(dock)
+        if self.active is dock:
+            self.active = self.docks[-1] if self.docks else None
+        self.host.placeholder.setVisible(not self.docks)
+        dock.deleteLater()
+
+    def refresh_all(self):
+        if self.base is None:
+            return
+        if not self.base.is_dir():
+            self.say(f"Folder chính không còn: {self.base}")
+            self.base = None
+            self.tree.clear()
+            for dock in list(self.docks):
+                dock.close()
+            return
+        self.tree.refresh()
+        for dock in list(self.docks):
+            folder = dock.pane.folder
+            if folder is None or not folder.is_dir():
+                self.log(f"Folder không còn, đóng docker: {folder}")
+                dock.close()
+            else:
+                dock.pane.reload()
+
+    # --- thao tác file ---
+    def request_transfer(self, paths, dest: Path, mode: str, confirm: bool = True):
+        paths = [Path(p) for p in paths]
+        if not paths:
+            return
+        if all(ops.same_path(p.parent, dest) for p in paths):
+            self.say("Nguồn và đích là một folder.")
+            return
+        count = sum(ops.is_image(p) for p in paths) or len(paths)
+        verb = "Copy" if mode == "copy" else "Move"
+        if confirm and count >= CONFIRM_AT:
+            sources = ", ".join(sorted({p.parent.name for p in paths}, key=ops.natural_key))
+            answer = QMessageBox.question(self, "Xác nhận", f"{verb} {count} ảnh từ {sources} → {dest.name}?")
+            if answer != QMessageBox.Yes:
+                return
+        self.finish_report(ops.transfer(paths, dest, mode))
+
+    def finish_report(self, report: ops.Report, title: str | None = None):
+        if report.done:
+            self.undo_stack.append(report)
+        if title is None:
+            images = sum(ops.is_image(target) for _, target in report.done)
+            names = {s.parent.name for s, _ in report.done} | {p.parent.name for p in report.identical}
+            sources = ", ".join(sorted(names, key=ops.natural_key))
+            verb = "Copy" if report.mode == "copy" else "Move"
+            title = f"{verb} {images} ảnh {sources} → {report.dest.name}"
+        extra = []
+        if report.renamed:
+            extra.append(f"{len(report.renamed)} đổi tên")
+        if report.identical:
+            extra.append(f"{len(report.identical)} trùng hệt")
+        if report.errors:
+            extra.append(f"{len(report.errors)} lỗi")
+        self.say(title + (f" ({', '.join(extra)})" if extra else ""))
+        for error in report.errors:
+            self.log(error)
+        if extra:
+            QMessageBox.information(self, "Kết quả", report_details(report))
+        self.refresh_all()
+
+    def ask_transfer(self, paths: list[Path], mode: str):
+        if not paths or self.base is None:
+            return
+        dialog = TransferDialog(self, paths, paths[0].parent, mode)
+        if dialog.exec_() == QDialog.Accepted:
+            self.request_transfer(paths, dialog.dest, dialog.mode)
+
+    def _split_active(self):
+        if self.active is not None:
+            self.split(self.active.pane)
+
+    def split(self, pane: FolderPane):
+        paths = pane.selected_paths()
+        if not paths or self.base is None or pane.folder is None:
+            self.say("Chọn ảnh cần tách trước.")
+            return
+        dialog = NameDialog(self, self.base, ops.next_folder_name(self.base, pane.folder.name), "Tách ra folder mới")
+        if dialog.exec_() == QDialog.Accepted:
+            self.log(f"Tạo folder: {dialog.folder.name}")
+            self.request_transfer(paths, dialog.folder, "move", confirm=False)
+
+    def new_folder(self):
+        if self.base is None:
+            return
+        folders = self.tree.selected_folders() or ops.list_subfolders(self.base)
+        sample = folders[-1].name if folders else "001"
+        dialog = NameDialog(self, self.base, ops.next_folder_name(self.base, sample), "Folder mới")
+        if dialog.exec_() == QDialog.Accepted:
+            self.say(f"Tạo folder: {dialog.folder.name}")
+            self.refresh_all()
+
+    def merge(self, folders: list[Path]):
+        if len(folders) < 2:
+            return
+        target = ops.merge_target(folders)
+        if target is None:
+            names = [f.name for f in folders]
+            name, ok = QInputDialog.getItem(self, "Merge", "Không folder nào có số. Chọn folder đích:", names, 0, False)
+            if not ok:
+                return
+            target = folders[names.index(name)]
+        sources = [f for f in folders if not ops.same_path(f, target)]
+        lines = "\n".join(f"  • {f.name} ({ops.count_files(f)} file)" for f in sources)
+        text = f"Gộp vào {target.name}:\n{lines}\n\nFolder nào rỗng sau khi chuyển sẽ bị xóa."
+        if QMessageBox.question(self, "Merge", text) != QMessageBox.Yes:
+            return
+        result = ops.merge_folders(target, sources)
+        for folder, rest in result.leftovers.items():
+            shown = "\n".join(rest[:20]) + (f"\n… và {len(rest) - 20} mục nữa" if len(rest) > 20 else "")
+            box = QMessageBox(QMessageBox.Question, "Còn sót file", f"{folder.name} vẫn còn:\n{shown}", parent=self)
+            box.addButton("Giữ lại", QMessageBox.RejectRole)
+            to_trash = box.addButton("Đưa vào Thùng rác", QMessageBox.AcceptRole)
+            box.exec_()
+            if box.clickedButton() is to_trash:
+                try:
+                    ops.trash(folder)
+                    self.log(f"Đã đưa {folder.name} vào Thùng rác.")
+                except OSError as e:
+                    self.log(str(e))
+        self.finish_report(result.report, f"Merge {len(sources)} folder → {target.name}")
+
+    def delete_paths(self, paths: list[Path]):
+        if not paths:
+            return
+        count, errors = ops.trash_files(paths)
+        self.say(f"Đã đưa {count} file vào Thùng rác.")
+        for error in errors:
+            self.log(error)
+        if errors:
+            QMessageBox.warning(self, "Lỗi", "\n".join(errors[:40]))
+        self.refresh_all()
+
+    def delete_selected(self):
+        focus = QApplication.focusWidget()
+        if focus is not None and (focus is self.tree or self.tree.isAncestorOf(focus)):
+            paths = self.tree.selected_images()
+        else:
+            paths = self.active.pane.selected_paths() if self.active else []
+        self.delete_paths(paths)
+
+    def trash_folders(self, folders: list[Path]):
+        names = ", ".join(f.name for f in folders)
+        if QMessageBox.question(self, "Thùng rác", f"Đưa {len(folders)} folder vào Thùng rác?\n{names}") != QMessageBox.Yes:
+            return
+        for folder in folders:
+            try:
+                ops.trash(folder)
+                self.log(f"Đã đưa {folder.name} vào Thùng rác.")
+            except OSError as e:
+                self.log(str(e))
+        self.refresh_all()
+
+    def undo_last(self):
+        if not self.undo_stack:
+            self.say("Không có thao tác để hoàn tác.")
+            return
+        report = self.undo_stack.pop()
+        notes = ops.undo(report)
+        if report.mode == "move" and report.identical:
+            notes.append(f"{len(report.identical)} file trùng hệt đã ở Thùng rác, không khôi phục.")
+        verb = "Copy" if report.mode == "copy" else "Move"
+        self.say(f"Đã hoàn tác: {verb} {len(report.done)} file → {report.dest.name}")
+        if notes:
+            QMessageBox.information(self, "Hoàn tác", "\n".join(notes))
+        self.refresh_all()
+
+
+def main():
+    app = QApplication(sys.argv)
+    qss = APP_DIR / "MacOS.qss"
+    if qss.is_file():
+        app.setStyleSheet(qss.read_text(encoding="utf-8"))
+    window = MainWindow()
+    window.show()
+    sys.exit(app.exec_())
+
+
+if __name__ == "__main__":
+    main()

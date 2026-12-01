@@ -310,5 +310,98 @@ class SettingsTest(TempDirTest):
         self.assertEqual([p.name for p in path.parent.iterdir()], ["s.json"])
 
 
+class UiSmokeTest(TempDirTest):
+    @classmethod
+    def setUpClass(cls):
+        from PyQt5.QtWidgets import QApplication
+
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        super().setUp()
+        from PyQt5.QtGui import QColor, QImage
+
+        import manager_folder3 as ui
+
+        self.ui = ui
+        self.base = self.root / "base"
+        for n in (1, 2, 3, 10, 11):
+            folder = self.base / f"Group_{n}"
+            folder.mkdir(parents=True)
+            for k in (1, 2):
+                image = QImage(8, 8, QImage.Format_RGB32)
+                image.fill(QColor("red"))
+                # Tên khác nhau giữa các folder để move không đụng file trùng (trùng thì có popup modal).
+                self.assertTrue(image.save(str(folder / f"g{n}_{k}.png")))
+        self.settings_file = self.root / "settings.json"
+        self.win = self.new_window()
+        self.win.set_base(self.base)
+
+    def new_window(self):
+        win = self.ui.MainWindow(settings_file=self.settings_file)
+        self.addCleanup(self.close_window, win)
+        return win
+
+    def close_window(self, win):
+        from PyQt5.QtCore import QThreadPool
+
+        win.close()
+        win.deleteLater()
+        QThreadPool.globalInstance().waitForDone()
+        self.app.processEvents()
+
+    def tree_rows(self):
+        tree = self.win.tree
+        return [(tree.topLevelItem(i).text(0), tree.topLevelItem(i).text(1)) for i in range(tree.topLevelItemCount())]
+
+    def test_tree_lists_folders_in_natural_order_with_counts(self):
+        self.assertEqual(
+            self.tree_rows(),
+            [("Group_1", "2"), ("Group_2", "2"), ("Group_3", "2"), ("Group_10", "2"), ("Group_11", "2")],
+        )
+
+    def test_fifth_folder_replaces_active_dock(self):
+        for n in (1, 2, 3, 10):
+            self.win.open_folder(self.base / f"Group_{n}")
+        self.assertEqual(len(self.win.docks), 4)
+        second = self.win.docks[1]
+        self.win.set_active(second)
+        self.win.open_folder(self.base / "Group_11")
+        self.assertEqual(len(self.win.docks), 4)
+        self.assertEqual(second.pane.folder, self.base / "Group_11")
+        self.win.open_folder(self.base / "Group_1")
+        self.assertEqual(len(self.win.docks), 4)
+        self.assertIs(self.win.active, self.win.docks[0])
+
+    def test_pane_switches_single_and_grid(self):
+        pane = self.win.open_folder(self.base / "Group_1").pane
+        self.assertEqual([p.name for p in pane.paths], ["g1_1.png", "g1_2.png"])
+        pane.show_single(1)
+        self.assertTrue(pane.is_single())
+        self.assertEqual(pane.current_path().name, "g1_2.png")
+        pane.step(1)
+        self.assertEqual(pane.current_path().name, "g1_1.png")
+        pane.show_grid()
+        self.assertFalse(pane.is_single())
+
+    def test_transfer_and_undo_refresh_tree_and_docks(self):
+        pane = self.win.open_folder(self.base / "Group_2").pane
+        self.win.request_transfer([self.base / "Group_1" / "g1_1.png"], self.base / "Group_2", "move")
+        self.assertEqual(self.tree_rows()[:2], [("Group_1", "1"), ("Group_2", "3")])
+        self.assertEqual(len(pane.paths), 3)
+        self.win.undo_last()
+        self.assertEqual(self.tree_rows()[:2], [("Group_1", "2"), ("Group_2", "2")])
+        self.assertEqual(len(pane.paths), 2)
+
+    def test_same_folder_drop_is_refused(self):
+        self.win.request_transfer([self.base / "Group_1" / "g1_1.png"], self.base / "Group_1", "move")
+        self.assertEqual(self.win.undo_stack, [])
+
+    def test_base_folder_is_remembered(self):
+        self.assertEqual(ops.load_settings(self.settings_file)["last_base"], str(self.base))
+        again = self.new_window()
+        self.assertEqual(again.base, self.base)
+
+
 if __name__ == "__main__":
     unittest.main()
