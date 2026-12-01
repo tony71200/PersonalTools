@@ -15,7 +15,7 @@ from PyQt5.QtWidgets import (
     QAbstractItemView, QAction, QApplication, QDialog, QDialogButtonBox, QDockWidget, QFileDialog, QFrame,
     QGraphicsPixmapItem, QGraphicsScene, QGraphicsView, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListView,
     QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSplitter,
-    QStackedWidget, QStyle, QStyledItemDelegate, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QSizePolicy, QStackedWidget, QStyle, QStyledItemDelegate, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 import folder_ops as ops
@@ -517,6 +517,8 @@ class FolderPane(QFrame):
         self.btn_mode = QToolButton()
         self.btn_mode.clicked.connect(self.toggle_mode)
         self.lbl_info = QLabel()
+        # Tên file dài không được ép docker rộng ra (QLabel mặc định không co nhỏ hơn chữ).
+        self.lbl_info.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.btn_out = QToolButton(text="−")
         self.btn_fit = QToolButton(text="Fit")
         self.btn_in = QToolButton(text="+")
@@ -886,6 +888,7 @@ class MainWindow(QMainWindow):
         self.log_dock.setObjectName("log")
         self.log_dock.setWidget(self.log_view)
         self.addDockWidget(Qt.BottomDockWidgetArea, self.log_dock)
+        self.resizeDocks([self.log_dock], [110], Qt.Vertical)
 
         toolbar = self.addToolBar("Chính")
         toolbar.setObjectName("main_toolbar")
@@ -995,7 +998,20 @@ class MainWindow(QMainWindow):
         self.host.placeholder.hide()
         dock.pane.set_folder(folder)
         self.set_active(dock)
+        QTimer.singleShot(0, self._balance_docks)  # đợi Qt xếp layout docker mới xong rồi mới chia đều
         return dock
+
+    def _balance_docks(self):
+        """Chia đều lưới 2×2: [0] trên-trái, [1] trên-phải, [2] dưới [0], [3] dưới [1]."""
+        docked = [d for d in self.docks if not d.isFloating()]
+        if len(docked) != len(self.docks):
+            return
+        half_w, half_h = max(1, self.host.width() // 2), max(1, self.host.height() // 2)
+        if len(docked) >= 2:
+            self.host.resizeDocks(docked[:2], [half_w, half_w], Qt.Horizontal)
+        for top, bottom in ((0, 2), (1, 3)):
+            if bottom < len(docked):
+                self.host.resizeDocks([docked[top], docked[bottom]], [half_h, half_h], Qt.Vertical)
 
     def _dock_closed(self, dock: ImageDock):
         if dock in self.docks:
