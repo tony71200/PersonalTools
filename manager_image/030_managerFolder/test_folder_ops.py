@@ -212,5 +212,43 @@ class TransferTest(TempDirTest):
         self.assertEqual(self.names(self.src), [])
 
 
+class UndoTest(TempDirTest):
+    def setUp(self):
+        super().setUp()
+        self.src = self.root / "Group_1"
+        self.dst = self.root / "Group_2"
+        self.dst.mkdir(parents=True)
+        make(self.src / "001.png", b"image")
+        make(self.src / "001.txt", b"prompt")
+
+    def test_undo_move_puts_files_back(self):
+        report = ops.transfer([self.src / "001.png"], self.dst, "move")
+        self.assertEqual(ops.undo(report), [])
+        self.assertEqual(sorted(p.name for p in self.src.iterdir()), ["001.png", "001.txt"])
+        self.assertEqual(list(self.dst.iterdir()), [])
+
+    def test_undo_copy_trashes_copies(self):
+        report = ops.transfer([self.src / "001.png"], self.dst, "copy")
+        self.assertEqual(ops.undo(report), [])
+        self.assertEqual(list(self.dst.iterdir()), [])
+        self.assertEqual(sorted(p.name for p in self.trashed), ["001.png", "001.txt"])
+        self.assertTrue((self.src / "001.png").exists())
+
+    def test_undo_skips_when_original_taken(self):
+        report = ops.transfer([self.src / "001.png"], self.dst, "move")
+        make(self.src / "001.png", b"new one")
+        problems = ops.undo(report)
+        self.assertEqual(len(problems), 1)
+        self.assertTrue((self.dst / "001.png").exists())
+        self.assertEqual((self.src / "001.png").read_bytes(), b"new one")
+        self.assertTrue((self.src / "001.txt").exists())
+
+    def test_undo_recreates_removed_source_folder(self):
+        report = ops.transfer([self.src / "001.png"], self.dst, "move")
+        self.src.rmdir()
+        self.assertEqual(ops.undo(report), [])
+        self.assertTrue((self.src / "001.png").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

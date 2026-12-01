@@ -224,3 +224,23 @@ def trash_files(files) -> tuple[int, list[str]]:
             except OSError as e:
                 errors.append(str(e))
     return count, errors
+
+
+def undo(report: Report) -> list[str]:
+    """Move: chuyển ngược về chỗ cũ (không ghi đè). Copy: đưa bản copy vào Thùng rác."""
+    problems = []
+    for source, target in reversed(report.done):
+        if report.mode == "copy":
+            try:
+                trash(target)
+            except OSError as e:
+                problems.append(str(e))
+            continue
+        if os.path.lexists(source):
+            problems.append(f"{source.name}: chỗ cũ đã có file khác, bỏ qua.")
+            continue
+        source.parent.mkdir(parents=True, exist_ok=True)
+        ok, error = _qfile_op(target, source, "move")
+        if not ok:
+            problems.append(f"{target} → {source}: {error}")
+    return problems
