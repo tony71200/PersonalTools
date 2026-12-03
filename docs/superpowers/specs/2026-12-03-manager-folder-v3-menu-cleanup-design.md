@@ -108,6 +108,10 @@ Docker chỉ hiện ảnh của đúng folder đó. Docker không hiện folder 
   - Nếu không chọn gì thì tạo trong folder chính.
 - **Merge:** chỉ áp dụng khi mọi folder đã chọn cùng cha. Khác cha thì báo "Chỉ gộp được các folder cùng cấp." rồi dừng.
 - Hai dialog `NameDialog` và `TransferDialog` (Folder mới… trong dialog chuyển) nhận `parent` thay cho `self.base`.
+- Nếu nguồn là chính folder chính thì folder mới được tạo **trong** folder chính, không tạo ra ngoài.
+- `TransferDialog` liệt kê mọi folder ở mọi cấp: đầu tiên là folder chính, ghi `(folder chính)`, sau đó là các folder khác theo đường dẫn tương đối.
+  - Ô lọc tìm theo đường dẫn tương đối.
+  - Hàm mới `all_folders(base)` trả mọi folder con cháu, theo thứ tự của cây.
 
 ### Kéo thả
 
@@ -219,7 +223,8 @@ Giao diện, dialog `CleanupDialog`:
   3. `rmdir` nếu folder đã rỗng.
 - Gộp `done`, `renamed`, `identical` và `errors` của mọi folder vào **một** `Report`, với `label = "Gỡ N folder 1 ảnh"` và `dest = base`.
 - Ctrl+Z chạy `undo()` hiện có: file về chỗ cũ, và `mkdir(parents=True)` tạo lại folder. File rác không được khôi phục.
-- Folder bị bỏ qua (ảnh giống hệt đã có ở cha, hoặc lỗi) được báo trong popup kết quả.
+- Nếu ở folder cha đã có ảnh giống hệt, ảnh trong folder vào Thùng rác theo quy tắc cũ, folder vẫn bị xóa, và có báo trong popup. Ảnh này không được khôi phục khi Ctrl+Z.
+- Folder chuyển lỗi thì giữ nguyên và được báo trong popup.
 - Chỉ chạy một lượt. Nếu folder cha vừa trở thành folder 1 ảnh thì người dùng chạy lại.
 
 Giao diện: `CleanupDialog` giống mục a, mỗi dòng dạng `Group_3/sub → img.png`. Kết quả đi qua `finish_report` như các thao tác chuyển file khác.
@@ -271,7 +276,7 @@ Giao diện: `CleanupDialog` giống mục a, mỗi dòng dạng `Group_3/sub �
   - không được chọn: có file lạ; có folder con; có 2 ảnh.
 - **Gỡ folder 1 ảnh:**
   - cha có file trùng tên khác nội dung thì đổi thành `_1`;
-  - cha có file giống hệt thì bỏ qua và folder vẫn còn;
+  - cha có file giống hệt thì ảnh nguồn vào Thùng rác và folder bị xóa;
   - undo tạo lại folder và trả ảnh về.
 
 **UI smoke (offscreen)**
