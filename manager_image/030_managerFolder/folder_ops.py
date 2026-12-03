@@ -7,6 +7,7 @@ import os
 import re
 import tempfile
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 
 from PyQt5.QtCore import QFile
@@ -105,6 +106,56 @@ def merge_target(folders: list[Path]) -> Path | None:
     return min(numbered)[2] if numbered else None
 
 
+TAGS = ("text", "parent", "date", "stem", "num")
+
+
+def validate_template(tokens, allow_stem: bool = True) -> str | None:
+    """Lý do mẫu tên sai, hoặc None nếu dùng được. Tag Số bắt buộc, đúng một, nằm cuối."""
+    if not isinstance(tokens, list) or not tokens:
+        return "Mẫu tên đang rỗng."
+    if not all(isinstance(t, dict) for t in tokens):
+        return "Mẫu tên hỏng."
+    tags = [t.get("tag") for t in tokens]
+    if tags.count("num") != 1:
+        return "Mẫu phải có đúng một tag Số."
+    if tags[-1] != "num":
+        return "Tag Số phải nằm cuối."
+    for token in tokens:
+        tag = token.get("tag")
+        if tag not in TAGS or (tag == "stem" and not allow_stem):
+            return f"Tag không dùng được: {tag!r}"
+        if tag == "text" and not str(token.get("value", "")).strip():
+            return "Tag Chữ đang rỗng."
+        if tag == "num" and token.get("width") not in (1, 2, 3, 4):
+            return "Độ rộng số phải từ 1 đến 4."
+    return None
+
+
+def template_prefix(tokens, parent: Path, stem: str = "", today: date | None = None) -> str:
+    today = today or date.today()
+    values = {"parent": Path(parent).name, "date": today.strftime("%Y%m%d"), "stem": stem}
+    return "_".join(
+        str(t.get("value", "")).strip() if t["tag"] == "text" else values[t["tag"]]
+        for t in tokens
+        if t["tag"] != "num"
+    )
+
+
+def render_name(tokens, number: int, parent: Path, stem: str = "", today: date | None = None) -> str:
+    return format_folder_name(template_prefix(tokens, parent, stem, today), number, tokens[-1]["width"])
+
+
+def next_template_name(parent: Path, tokens, today: date | None = None) -> str:
+    """Số lớn nhất + 1 trong các folder con của `parent` có cùng tiền tố với mẫu."""
+    prefix = template_prefix(tokens, parent, today=today)
+    numbers = [
+        p[1]
+        for folder in list_subfolders(parent)
+        if (p := parse_folder_name(folder.name)) and p[0] == prefix
+    ]
+    return format_folder_name(prefix, max(numbers, default=0) + 1, tokens[-1]["width"])
+
+
 def grid_columns(width: int) -> int:
     return max(1, min(3, width // 400))
 
@@ -112,7 +163,8 @@ def grid_columns(width: int) -> int:
 _BAD_CHARS = set('<>:"/\\|?*')
 
 
-def create_folder(base: Path, name: str) -> Path:
+def validate_name(name: str) -> str:
+    """Tên file/folder hợp lệ trên Windows; trả tên đã strip, sai thì ValueError."""
     name = name.strip()
     if (
         not name
@@ -120,7 +172,12 @@ def create_folder(base: Path, name: str) -> Path:
         or name.endswith((".", " "))
         or any(c in _BAD_CHARS or ord(c) < 32 for c in name)
     ):
-        raise ValueError(f"Tên folder không hợp lệ: {name!r}")
+        raise ValueError(f"Tên không hợp lệ: {name!r}")
+    return name
+
+
+def create_folder(base: Path, name: str) -> Path:
+    name = validate_name(name)
     folder = Path(base) / name
     if os.path.lexists(folder):
         raise ValueError(f"{name} đã tồn tại.")

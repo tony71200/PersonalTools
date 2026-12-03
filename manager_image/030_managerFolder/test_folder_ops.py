@@ -4,6 +4,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest import mock
 
@@ -136,6 +137,58 @@ class NamingTest(TempDirTest):
         for bad in ("Group_1", "", "a:b", "x.", "..", "a/b"):
             with self.assertRaises(ValueError, msg=bad):
                 ops.create_folder(self.root, bad)
+
+
+DAY = date(2026, 12, 3)
+GROUP2 = [{"tag": "text", "value": "Group"}, {"tag": "num", "width": 2}]
+
+
+class TemplateTest(TempDirTest):
+    def test_validate_template_accepts_good(self):
+        self.assertIsNone(ops.validate_template(GROUP2))
+        self.assertIsNone(ops.validate_template([{"tag": "num", "width": 3}]))
+        self.assertIsNone(ops.validate_template([{"tag": "stem"}, {"tag": "num", "width": 1}]))
+
+    def test_validate_template_rejects_bad(self):
+        bad = [
+            None,
+            [],
+            [{"tag": "text", "value": "a"}],
+            [{"tag": "num", "width": 1}, {"tag": "text", "value": "a"}],
+            [{"tag": "num", "width": 1}, {"tag": "num", "width": 1}],
+            [{"tag": "bogus"}, {"tag": "num", "width": 1}],
+            [{"tag": "text", "value": "  "}, {"tag": "num", "width": 1}],
+            [{"tag": "num", "width": 5}],
+            ["text", {"tag": "num", "width": 1}],
+        ]
+        for tokens in bad:
+            self.assertIsNotNone(ops.validate_template(tokens), tokens)
+        stem = [{"tag": "stem"}, {"tag": "num", "width": 1}]
+        self.assertIsNotNone(ops.validate_template(stem, allow_stem=False))
+
+    def test_render_name_each_tag(self):
+        parent = self.root / "dup"
+        self.assertEqual(ops.render_name(GROUP2, 1, parent, today=DAY), "Group_01")
+        tokens = [{"tag": "parent"}, {"tag": "date"}, {"tag": "num", "width": 3}]
+        self.assertEqual(ops.render_name(tokens, 7, parent, today=DAY), "dup_20261203_007")
+        tokens = [{"tag": "stem"}, {"tag": "num", "width": 1}]
+        self.assertEqual(ops.render_name(tokens, 2, parent, stem="a", today=DAY), "a_2")
+        self.assertEqual(ops.render_name([{"tag": "num", "width": 3}], 7, parent), "007")
+        self.assertEqual(ops.render_name(GROUP2, 123, parent), "Group_123")
+
+    def test_next_template_name(self):
+        for name in ("Group_01", "Group_07", "Post_3", "misc"):
+            (self.root / name).mkdir()
+        self.assertEqual(ops.next_template_name(self.root, GROUP2), "Group_08")
+        self.assertEqual(ops.next_template_name(self.root, [{"tag": "text", "value": "New"}, {"tag": "num", "width": 1}]), "New_1")
+        (self.root / "P" / "P_4").mkdir(parents=True)
+        self.assertEqual(ops.next_template_name(self.root / "P", [{"tag": "parent"}, {"tag": "num", "width": 1}]), "P_5")
+
+    def test_validate_name(self):
+        self.assertEqual(ops.validate_name(" a "), "a")
+        for bad in ("", "a:b", "x.", "..", "a/b", "a?b"):
+            with self.assertRaises(ValueError, msg=bad):
+                ops.validate_name(bad)
 
 
 class TransferTest(TempDirTest):
