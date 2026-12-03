@@ -218,6 +218,7 @@ class Report:
     identical: list[Path] = field(default_factory=list)
     same_folder: list[Path] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    label: str = ""
 
 
 def _groups(files, errors: list[str]) -> list[list[Path]]:
@@ -248,6 +249,12 @@ def same_content(a: Path, b: Path) -> bool:
 
 
 def _qfile_op(source: Path, target: Path, mode: str) -> tuple[bool, str]:
+    if mode == "move" and Path(source).is_dir():
+        try:
+            os.rename(source, target)
+        except OSError as e:
+            return False, str(e)
+        return True, ""
     file = QFile(str(source))
     ok = file.rename(str(target)) if mode == "move" else file.copy(str(target))
     return ok, file.errorString()
@@ -307,6 +314,80 @@ def trash_files(files) -> tuple[int, list[str]]:
             except OSError as e:
                 errors.append(str(e))
     return count, errors
+
+
+def _key(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
+def rename_paths(pairs, label: str = "") -> Report:
+    """Đổi tên 2 bước (qua tên tạm) để đổi chéo không đè nhau; report.done ghi từng bước nên undo() đi ngược được."""
+    pairs = [(Path(old), Path(new)) for old, new in pairs if str(old) != str(new)]
+    report = Report("move", pairs[0][1].parent if pairs else Path("."), label=label)
+    staged: list[tuple[Path, Path]] = []
+    for i, (old, _new) in enumerate(pairs):
+        tmp = old.with_name(f".__mf3_tmp_{i}_{old.name}")
+        ok, error = _qfile_op(old, tmp, "move")
+        if not ok:
+            report.errors.append(f"{old.name}: {error}")
+            for done_old, done_tmp in reversed(staged):
+                _qfile_op(done_tmp, done_old, "move")
+            report.done.clear()
+            return report
+        staged.append((old, tmp))
+        report.done.append((old, tmp))
+    for (old, new), (_old, tmp) in zip(pairs, staged):
+        ok, error = _qfile_op(tmp, new, "move")
+        if ok:
+            report.done.append((tmp, new))
+        else:
+            report.errors.append(f"{old.name} → {new.name}: {error} (đang giữ tên tạm {tmp.name})")
+    return report
+
+
+def single_rename_pairs(path: Path, new_name: str) -> list[tuple[Path, Path]]:
+    """Folder: đổi tên folder. Ảnh: new_name là stem mới cho cả nhóm file đi kèm."""
+    path = Path(path)
+    new_name = validate_name(new_name)
+    if path.is_dir():
+        return [(path, path.with_name(new_name))]
+    return [(f, f.with_name(new_name + f.suffix)) for f in file_group(path)]
+
+
+def image_rename_pairs(images, tokens, today: date | None = None) -> list[tuple[Path, Path]]:
+    """Đánh số 1, 2, 3… theo natural sort tên cũ; mỗi ảnh kéo theo file đi kèm."""
+    seen, firsts = set(), []
+    for image in sorted(map(Path, images), key=lambda p: natural_key(p.name)):
+        key = (_key(image.parent), image.stem)
+        if key not in seen:
+            seen.add(key)
+            firsts.append(image)
+    pairs = []
+    for number, image in enumerate(firsts, 1):
+        stem = render_name(tokens, number, image.parent, image.stem, today)
+        pairs += [(f, f.with_name(stem + f.suffix)) for f in file_group(image)]
+    return pairs
+
+
+def folder_rename_pairs(folders, tokens, today: date | None = None) -> list[tuple[Path, Path]]:
+    folders = sorted(map(Path, folders), key=lambda p: natural_key(p.name))
+    return [(f, f.with_name(render_name(tokens, n, f.parent, today=today))) for n, f in enumerate(folders, 1)]
+
+
+def rename_conflicts(pairs) -> list[Path]:
+    """Các tên mới bị trùng nhau, trùng file/folder không nằm trong danh sách, hoặc không hợp lệ."""
+    olds = {_key(old) for old, _ in pairs}
+    seen, bad = set(), []
+    for _old, new in pairs:
+        key = _key(new)
+        try:
+            valid = validate_name(new.name) == new.name
+        except ValueError:
+            valid = False
+        if not valid or key in seen or (key not in olds and os.path.lexists(new)):
+            bad.append(new)
+        seen.add(key)
+    return bad
 
 
 def undo(report: Report) -> list[str]:

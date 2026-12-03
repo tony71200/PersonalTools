@@ -322,6 +322,82 @@ class UndoTest(TempDirTest):
         self.assertTrue((self.src / "001.png").exists())
 
 
+class RenameTest(TempDirTest):
+    def setUp(self):
+        super().setUp()
+        self.f = self.root / "f"
+
+    def files(self):
+        return sorted(p.name for p in self.f.iterdir())
+
+    def test_rename_cycle_then_undo(self):
+        f = self.f
+        for n in (1, 2, 3):
+            make(f / f"{n}.png", str(n).encode())
+        pairs = [(f / "1.png", f / "2.png"), (f / "2.png", f / "3.png"), (f / "3.png", f / "1.png")]
+        self.assertEqual(ops.rename_conflicts(pairs), [])
+        report = ops.rename_paths(pairs, "Đổi tên 3 ảnh")
+        self.assertEqual(report.errors, [])
+        self.assertEqual(report.label, "Đổi tên 3 ảnh")
+        self.assertEqual(self.files(), ["1.png", "2.png", "3.png"])
+        self.assertEqual([(f / f"{n}.png").read_bytes() for n in (1, 2, 3)], [b"3", b"1", b"2"])
+        self.assertEqual(ops.undo(report), [])
+        self.assertEqual([(f / f"{n}.png").read_bytes() for n in (1, 2, 3)], [b"1", b"2", b"3"])
+        self.assertEqual(self.files(), ["1.png", "2.png", "3.png"])
+
+    def test_failed_stage_restores_names(self):
+        make(self.f / "a.png")
+        report = ops.rename_paths([(self.f / "a.png", self.f / "b.png"), (self.f / "missing.png", self.f / "c.png")])
+        self.assertEqual(report.done, [])
+        self.assertEqual(len(report.errors), 1)
+        self.assertEqual(self.files(), ["a.png"])
+
+    def test_image_pairs_take_companions_in_natural_order(self):
+        for name in ("10.png", "2.png", "2.txt"):
+            make(self.f / name)
+        tokens = [{"tag": "text", "value": "a"}, {"tag": "num", "width": 2}]
+        pairs = ops.image_rename_pairs([self.f / "10.png", self.f / "2.png"], tokens)
+        self.assertEqual(
+            [(o.name, n.name) for o, n in pairs],
+            [("2.png", "a_01.png"), ("2.txt", "a_01.txt"), ("10.png", "a_02.png")],
+        )
+        stem = [{"tag": "stem"}, {"tag": "num", "width": 1}]
+        self.assertEqual(ops.image_rename_pairs([self.f / "2.png"], stem)[0][1].name, "2_1.png")
+
+    def test_folder_rename_and_undo(self):
+        (self.root / "b").mkdir()
+        make(self.root / "a" / "x.png")
+        tokens = [{"tag": "text", "value": "G"}, {"tag": "num", "width": 1}]
+        pairs = ops.folder_rename_pairs([self.root / "b", self.root / "a"], tokens)
+        self.assertEqual([(o.name, n.name) for o, n in pairs], [("a", "G_1"), ("b", "G_2")])
+        report = ops.rename_paths(pairs)
+        self.assertEqual(report.errors, [])
+        self.assertTrue((self.root / "G_1" / "x.png").exists())
+        self.assertEqual(ops.undo(report), [])
+        self.assertTrue((self.root / "a" / "x.png").exists())
+        self.assertTrue((self.root / "b").is_dir())
+
+    def test_single_rename_pairs(self):
+        make(self.f / "1.png")
+        make(self.f / "1.txt")
+        self.assertEqual(
+            [(o.name, n.name) for o, n in ops.single_rename_pairs(self.f / "1.png", " z ")],
+            [("1.png", "z.png"), ("1.txt", "z.txt")],
+        )
+        self.assertEqual(ops.single_rename_pairs(self.f, "g"), [(self.f, self.root / "g")])
+        with self.assertRaises(ValueError):
+            ops.single_rename_pairs(self.f / "1.png", "a?b")
+
+    def test_rename_conflicts(self):
+        f = self.f
+        for name in ("a.png", "b.png", "other.png"):
+            make(f / name)
+        self.assertEqual(ops.rename_conflicts([(f / "a.png", f / "x.png"), (f / "b.png", f / "x.png")]), [f / "x.png"])
+        self.assertEqual(ops.rename_conflicts([(f / "a.png", f / "other.png")]), [f / "other.png"])
+        self.assertEqual(ops.rename_conflicts([(f / "a.png", f / "b.png"), (f / "b.png", f / "a.png")]), [])
+        self.assertEqual(ops.rename_conflicts([(f / "a.png", f / "a?b.png")]), [f / "a?b.png"])
+
+
 class MergeTest(TempDirTest):
     def setUp(self):
         super().setUp()
