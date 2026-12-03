@@ -563,6 +563,48 @@ class UiSmokeTest(TempDirTest):
         for key, shortcut in expected.items():
             self.assertEqual(self.win.acts[key].shortcut().toString(), shortcut, key)
 
+    def test_rename_folder_follows_dock_and_undo(self):
+        dock = self.win.open_folder(self.base / "Group_2")
+        self.win.rename_one(self.base / "Group_2", "Moi")
+        self.assertEqual(dock.pane.folder, self.base / "Moi")
+        self.assertEqual(len(dock.pane.paths), 2)
+        self.assertIn(("Moi", "2"), self.tree_rows())
+        self.win.undo_last()
+        self.assertEqual(dock.pane.folder, self.base / "Group_2")
+        self.assertTrue((self.base / "Group_2" / "g2_1.png").exists())
+
+    def test_rename_image_takes_companion(self):
+        (self.base / "Group_1" / "g1_1.txt").write_text("p", encoding="utf-8")
+        self.win.rename_one(self.base / "Group_1" / "g1_1.png", "z")
+        self.assertTrue((self.base / "Group_1" / "z.png").exists())
+        self.assertTrue((self.base / "Group_1" / "z.txt").exists())
+
+    def test_renumber_folders_and_undo(self):
+        tokens = [{"tag": "text", "value": "Group"}, {"tag": "num", "width": 2}]
+        pairs = ops.folder_rename_pairs(ops.list_subfolders(self.base), tokens)
+        self.win.rename_items(pairs, "Đánh số lại 5 folder")
+        self.assertEqual([r[0] for r in self.tree_rows()], ["Group_01", "Group_02", "Group_03", "Group_04", "Group_05"])
+        self.win.undo_last()
+        self.assertEqual([r[0] for r in self.tree_rows()], ["Group_1", "Group_2", "Group_3", "Group_10", "Group_11"])
+
+    def test_rename_dialog_blocks_conflicts_and_inserts_before_number(self):
+        from PyQt5.QtWidgets import QDialogButtonBox
+
+        dialog = self.ui.RenameDialog(self.win, "t", [{"tag": "num", "width": 1}], "folder", lambda tokens: [("a", "b", True)])
+        self.assertFalse(dialog.buttons.button(QDialogButtonBox.Ok).isEnabled())
+        dialog.editor._insert("date")
+        self.assertEqual([t["tag"] for t in dialog.tokens()], ["date", "num"])
+        dialog.deleteLater()
+
+    def test_template_falls_back_to_default(self):
+        self.win.settings["image_template"] = [{"tag": "text", "value": "x"}]
+        self.assertEqual(self.win.template("image_template"), self.ui.DEFAULT_TEMPLATES["image_template"])
+
+    def test_rename_action_has_f2(self):
+        self.assertEqual(self.win.acts["rename"].shortcut().toString(), "F2")
+        for key in ("folder_format", "renumber", "batch_rename"):
+            self.assertIn(key, self.win.acts)
+
     def test_view_actions_toggle(self):
         self.win.acts["tree_mode"].trigger()
         self.assertFalse(self.win.tree.thumb_mode)

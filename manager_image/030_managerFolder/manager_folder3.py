@@ -15,7 +15,8 @@ from PyQt5.QtWidgets import (
     QAbstractItemView, QAction, QApplication, QDialog, QDialogButtonBox, QDockWidget, QFileDialog, QFrame,
     QGraphicsPixmapItem, QGraphicsScene, QGraphicsView, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListView,
     QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSplitter,
-    QSizePolicy, QStackedWidget, QStyle, QStyledItemDelegate, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QSizePolicy, QSpinBox, QStackedWidget, QStyle, QStyledItemDelegate, QTableWidget, QTableWidgetItem, QToolButton,
+    QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 import folder_ops as ops
@@ -32,6 +33,11 @@ PATH_ROLE = Qt.UserRole
 KIND_ROLE = Qt.UserRole + 1
 LOADED_ROLE = Qt.UserRole + 2
 ALWAYS_ON = {"pick_base", "quit", "undo", "tree_mode", "dock_mode", "log"}  # các mục dùng được khi chưa chọn folder chính
+TAG_LABELS = {"text": "Chữ", "parent": "Folder cha", "date": "Ngày", "stem": "Tên gốc", "num": "Số"}
+DEFAULT_TEMPLATES = {
+    "folder_template": [{"tag": "text", "value": "Group"}, {"tag": "num", "width": 1}],
+    "image_template": [{"tag": "parent"}, {"tag": "num", "width": 3}],
+}
 
 
 # ------------------------------ Tiện ích ------------------------------
@@ -77,6 +83,12 @@ def report_details(report: ops.Report) -> str:
     lines += [f"Lỗi: {e}" for e in report.errors]
     more = f"\n… và {len(lines) - 40} dòng nữa" if len(lines) > 40 else ""
     return "\n".join(lines[:40]) + more
+
+
+def preview_rows(pairs) -> list[tuple[str, str, bool]]:
+    """Dòng (tên cũ, tên mới, bị trùng/sai) cho bảng xem trước; bỏ dòng không đổi tên."""
+    bad = {str(p) for p in ops.rename_conflicts(pairs)}
+    return [(old.name, new.name, str(new) in bad) for old, new in pairs if str(old) != str(new)]
 
 
 # ------------------------------ Tải thumbnail ở nền ------------------------------
@@ -262,12 +274,14 @@ class FolderTree(QTreeWidget):
             if len(folders) >= 2:
                 menu.addAction(f"Merge {len(folders)} folder", lambda: self.win.merge(folders))
             menu.addAction("Folder mới…", self.win.new_folder)
+            menu.addAction("Đổi tên…", self.win.rename_selected)
             menu.addSeparator()
             menu.addAction("Đưa vào Thùng rác", lambda: self.win.trash_folders(folders))
         else:
             images = self.selected_images()
             menu.addAction("Copy tới…", lambda: self.win.ask_transfer(images, "copy"))
             menu.addAction("Move tới…", lambda: self.win.ask_transfer(images, "move"))
+            menu.addAction("Đổi tên…", self.win.rename_selected)
             menu.addSeparator()
             menu.addAction("Đưa vào Thùng rác", lambda: self.win.delete_paths(images))
         menu.exec_(self.viewport().mapToGlobal(pos))
@@ -697,6 +711,7 @@ class FolderPane(QFrame):
         menu.addAction("Copy tới…", lambda: self.win.ask_transfer(paths, "copy"))
         menu.addAction("Move tới…", lambda: self.win.ask_transfer(paths, "move"))
         menu.addAction("Tách ra folder mới…", lambda: self.win.split(self))
+        menu.addAction("Đổi tên…", self.win.rename_selected)
         menu.addSeparator()
         menu.addAction("Đưa vào Thùng rác", lambda: self.win.delete_paths(paths))
         menu.exec_(global_pos)
@@ -877,6 +892,163 @@ class TransferDialog(QDialog):
         self.accept()
 
 
+class TemplateEditor(QWidget):
+    """Hàng nút tag + hàng chip. Tag mới chèn trước tag Số; tag Số luôn ở cuối, không xóa được."""
+
+    changed = pyqtSignal()
+
+    def __init__(self, tokens: list[dict], kind: str, parent=None):
+        super().__init__(parent)
+        self.kind = kind
+        self._tokens = [dict(t) for t in tokens]
+        buttons = QHBoxLayout()
+        buttons.addWidget(QLabel("Thêm tag:"))
+        for tag in ("text", "parent", "date") + (("stem",) if kind == "image" else ()):
+            button = QPushButton(TAG_LABELS[tag])
+            button.clicked.connect(lambda _checked=False, t=tag: self._insert(t))
+            buttons.addWidget(button)
+        buttons.addStretch(1)
+        self.chips = QHBoxLayout()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addLayout(buttons)
+        layout.addLayout(self.chips)
+        self._rebuild()
+
+    def tokens(self) -> list[dict]:
+        return [dict(t) for t in self._tokens]
+
+    def _insert(self, tag: str):
+        token = {"tag": "text", "value": "Group"} if tag == "text" else {"tag": tag}
+        self._tokens.insert(len(self._tokens) - 1, token)
+        self._rebuild()
+
+    def _move(self, i: int, delta: int):
+        j = i + delta
+        if 0 <= j < len(self._tokens) - 1:
+            self._tokens[i], self._tokens[j] = self._tokens[j], self._tokens[i]
+            self._rebuild()
+
+    def _remove(self, i: int):
+        del self._tokens[i]
+        self._rebuild()
+
+    def _set(self, token: dict, key: str, value):
+        token[key] = value
+        self.changed.emit()
+
+    def _rebuild(self):
+        while self.chips.count():
+            widget = self.chips.takeAt(0).widget()
+            if widget is not None:
+                widget.deleteLater()
+        for i, token in enumerate(self._tokens):
+            self.chips.addWidget(self._chip(i, token))
+        self.chips.addStretch(1)
+        self.changed.emit()
+
+    def _chip(self, i: int, token: dict) -> QFrame:
+        chip = QFrame()
+        chip.setFrameShape(QFrame.StyledPanel)
+        row = QHBoxLayout(chip)
+        row.setContentsMargins(4, 2, 4, 2)
+        row.addWidget(QLabel(TAG_LABELS.get(token.get("tag"), "?")))
+        if token.get("tag") == "num":
+            spin = QSpinBox()
+            spin.setRange(1, 4)
+            spin.setValue(token.get("width", 1) if token.get("width") in (1, 2, 3, 4) else 1)
+            spin.valueChanged.connect(lambda value, t=token: self._set(t, "width", value))
+            row.addWidget(spin)
+            return chip
+        if token.get("tag") == "text":
+            edit = QLineEdit(str(token.get("value", "")))
+            edit.setFixedWidth(90)
+            edit.textChanged.connect(lambda text, t=token: self._set(t, "value", text))
+            row.addWidget(edit)
+        for text, slot in (("◀", lambda: self._move(i, -1)), ("▶", lambda: self._move(i, 1)), ("×", lambda: self._remove(i))):
+            button = QToolButton(text=text)
+            button.clicked.connect(slot)
+            row.addWidget(button)
+        return chip
+
+
+class RenameDialog(QDialog):
+    """Sửa mẫu tên và xem trước bảng tên cũ → tên mới; OK bị khóa khi mẫu sai hoặc có tên trùng."""
+
+    def __init__(self, parent, title: str, tokens: list[dict], kind: str, preview):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.preview = preview
+        self.editor = TemplateEditor(tokens, kind)
+        self.error = QLabel()
+        self.error.setStyleSheet("color:#c62828")
+        self.table = QTableWidget(0, 2)
+        self.table.setHorizontalHeaderLabels(["Tên cũ", "Tên mới"])
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.editor)
+        layout.addWidget(self.table, 1)
+        layout.addWidget(self.error)
+        layout.addWidget(self.buttons)
+        self.resize(680, 480)
+        self.editor.changed.connect(self._update)
+        self._update()
+
+    def tokens(self) -> list[dict]:
+        return self.editor.tokens()
+
+    def _update(self):
+        tokens = self.editor.tokens()
+        error = ops.validate_template(tokens, allow_stem=self.editor.kind == "image")
+        rows = [] if error else self.preview(tokens)
+        bad = sum(1 for _old, _new, is_bad in rows if is_bad)
+        if error is None and bad:
+            error = f"{bad} tên bị trùng hoặc không hợp lệ."
+        self.error.setText(error or "")
+        self.buttons.button(QDialogButtonBox.Ok).setEnabled(error is None)
+        self.table.setRowCount(len(rows))
+        for r, (old, new, is_bad) in enumerate(rows):
+            for c, text in enumerate((old, new)):
+                cell = QTableWidgetItem(text)
+                if is_bad:
+                    cell.setForeground(QColor("#c62828"))
+                self.table.setItem(r, c, cell)
+
+
+class TextDialog(QDialog):
+    """Hỏi một dòng chữ; check(text) trả lý do lỗi hoặc None, lỗi hiện ngay trong dialog."""
+
+    def __init__(self, parent, title: str, label: str, text: str, check):
+        super().__init__(parent)
+        self.check, self.value = check, ""
+        self.setWindowTitle(title)
+        self.edit = QLineEdit(text)
+        self.edit.selectAll()
+        self.error = QLabel()
+        self.error.setStyleSheet("color:#c62828")
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(label))
+        layout.addWidget(self.edit)
+        layout.addWidget(self.error)
+        layout.addWidget(buttons)
+
+    def accept(self):
+        text = self.edit.text().strip()
+        error = self.check(text)
+        if error:
+            self.error.setText(error)
+            return
+        self.value = text
+        super().accept()
+
+
 # ------------------------------ Cửa sổ chính ------------------------------
 class MainWindow(QMainWindow):
     def __init__(self, settings_file: Path | None = None):
@@ -953,16 +1125,22 @@ class MainWindow(QMainWindow):
             ]),
             ("edit", "Sửa", [
                 ("undo", "Hoàn tác", "Ctrl+Z", self.undo_last),
+                ("rename", "Đổi tên…", "F2", self.rename_selected),
                 ("trash", "Đưa vào Thùng rác", "Delete", self.delete_selected),
             ]),
             ("folder", "Folder", [
                 ("new_folder", "Folder mới…", "Ctrl+Shift+N", self.new_folder),
                 ("split", "Tách ra folder mới…", "Ctrl+N", self._split_active),
                 ("merge", "Merge folder đã chọn", "Ctrl+M", self.merge_selected),
+                None,
+                ("folder_format", "Đặt format tên folder…", "", self.edit_folder_template),
+                ("renumber", "Đánh số lại folder…", "", self.renumber_folders),
             ]),
             ("image", "Ảnh", [
                 ("copy_to", "Copy tới…", "Ctrl+Shift+C", lambda: self.ask_transfer(self.focused_images(), "copy")),
                 ("move_to", "Move tới…", "Ctrl+Shift+M", lambda: self.ask_transfer(self.focused_images(), "move")),
+                None,
+                ("batch_rename", "Đổi tên hàng loạt…", "", self.batch_rename_images),
             ]),
             ("cleanup", "Dọn dẹp", []),
             ("view", "Xem", [
@@ -1275,6 +1453,119 @@ class MainWindow(QMainWindow):
                     self.log(str(e))
         self.finish_report(result.report, f"Merge {len(sources)} folder → {target.name}")
 
+    def template(self, key: str) -> list[dict]:
+        tokens = self.settings.get(key)
+        if ops.validate_template(tokens, allow_stem=key == "image_template") is None:
+            return [dict(t) for t in tokens]
+        return [dict(t) for t in DEFAULT_TEMPLATES[key]]
+
+    def _save_template(self, key: str, tokens: list[dict]):
+        self.settings[key] = tokens
+        self._save_settings()
+
+    def _follow_renames(self, moves):
+        """Docker đang mở folder bị đổi tên (hoặc nằm trong folder đó) trỏ sang đường dẫn mới.
+
+        Không kiểm tra is_dir: khi undo, tên tạm ở giữa đã biến mất. Cặp là file thì không bao giờ là tiền tố
+        của đường dẫn folder, nên relative_to tự loại.
+        """
+        for old, new in moves:
+            for dock in self.docks:
+                folder = dock.pane.folder
+                if folder is None:
+                    continue
+                try:
+                    rest = folder.relative_to(old)
+                except ValueError:
+                    continue
+                dock.pane.folder = new / rest
+
+    def rename_items(self, pairs, label: str):
+        bad = ops.rename_conflicts(pairs)
+        if bad:
+            self.say(f"Không đổi tên: {bad[0].name} bị trùng hoặc không hợp lệ.")
+            return
+        report = ops.rename_paths(pairs, label)
+        self._follow_renames(report.done)
+        self.finish_report(report, label)
+
+    def rename_one(self, path: Path, name: str):
+        pairs = ops.single_rename_pairs(path, name)
+        shown = name.strip() if path.is_dir() else name.strip() + path.suffix
+        self.rename_items(pairs, f"Đổi tên {path.name} → {shown}")
+
+    def _rename_target(self) -> Path | None:
+        if self._tree_has_focus():
+            items = self.tree.selectedItems()
+            return Path(items[0].data(0, PATH_ROLE)) if len(items) == 1 else None
+        paths = self.active.pane.selected_paths() if self.active else []
+        return paths[0] if len(paths) == 1 else None
+
+    def rename_selected(self):
+        path = self._rename_target()
+        if path is None:
+            self.say("Chọn đúng một folder hoặc một ảnh để đổi tên.")
+            return
+        old = path.name if path.is_dir() else path.stem
+
+        def check(name: str) -> str | None:
+            if name == old:
+                return "Tên chưa đổi."
+            try:
+                pairs = ops.single_rename_pairs(path, name)
+            except ValueError as e:
+                return str(e)
+            return "Tên đã có." if ops.rename_conflicts(pairs) else None
+
+        dialog = TextDialog(self, "Đổi tên", f"Tên mới cho {path.name}:", old, check)
+        if dialog.exec_() == QDialog.Accepted:
+            self.rename_one(path, dialog.value)
+
+    def edit_folder_template(self):
+        base = self.base
+        dialog = RenameDialog(
+            self, "Đặt format tên folder", self.template("folder_template"), "folder",
+            lambda tokens: [("Folder tiếp theo", ops.next_template_name(base, tokens), False)],
+        )
+        if dialog.exec_() == QDialog.Accepted:
+            self._save_template("folder_template", dialog.tokens())
+            self.say("Đã lưu format tên folder.")
+
+    def renumber_folders(self):
+        folders = self.tree.selected_folders() or ops.list_subfolders(self.base)
+        if not folders:
+            self.say("Không có folder để đánh số.")
+            return
+        if any(not ops.same_path(f.parent, folders[0].parent) for f in folders):
+            self.say("Chỉ đánh số được các folder cùng cấp.")
+            return
+        dialog = RenameDialog(
+            self, f"Đánh số lại {len(folders)} folder", self.template("folder_template"), "folder",
+            lambda tokens: preview_rows(ops.folder_rename_pairs(folders, tokens)),
+        )
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        self._save_template("folder_template", dialog.tokens())
+        self.rename_items(ops.folder_rename_pairs(folders, dialog.tokens()), f"Đánh số lại {len(folders)} folder")
+
+    def batch_rename_images(self):
+        if self.active is None or self.active.pane.folder is None:
+            self.say("Mở một folder vào docker trước.")
+            return
+        pane = self.active.pane
+        images = pane.selected_grid_paths() or list(pane.paths)
+        if not images:
+            self.say("Folder không có ảnh.")
+            return
+        dialog = RenameDialog(
+            self, f"Đổi tên {len(images)} ảnh", self.template("image_template"), "image",
+            lambda tokens: preview_rows(ops.image_rename_pairs(images, tokens)),
+        )
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        self._save_template("image_template", dialog.tokens())
+        self.rename_items(ops.image_rename_pairs(images, dialog.tokens()), f"Đổi tên {len(images)} ảnh")
+
     def delete_paths(self, paths: list[Path]):
         if not paths:
             return
@@ -1307,10 +1598,12 @@ class MainWindow(QMainWindow):
             return
         report = self.undo_stack.pop()
         notes = ops.undo(report)
+        self._follow_renames([(target, source) for source, target in reversed(report.done)])
         if report.mode == "move" and report.identical:
             notes.append(f"{len(report.identical)} file trùng hệt đã ở Thùng rác, không khôi phục.")
         verb = "Copy" if report.mode == "copy" else "Move"
-        self.say(f"Đã hoàn tác: {verb} {len(report.done)} file → {report.dest.name}")
+        what = report.label or f"{verb} {len(report.done)} file → {report.dest.name}"
+        self.say(f"Đã hoàn tác: {what}")
         if notes:
             QMessageBox.information(self, "Hoàn tác", "\n".join(notes))
         self.refresh_all()
