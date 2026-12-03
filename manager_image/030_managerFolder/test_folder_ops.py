@@ -562,6 +562,68 @@ class UiSmokeTest(TempDirTest):
         tree = self.win.tree
         return [(tree.topLevelItem(i).text(0), tree.topLevelItem(i).text(1)) for i in range(tree.topLevelItemCount())]
 
+    def make_png(self, path: Path):
+        from PyQt5.QtGui import QColor, QImage
+
+        image = QImage(8, 8, QImage.Format_RGB32)
+        image.fill(QColor("red"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.assertTrue(image.save(str(path)))
+
+    def test_tree_shows_root_images_and_nested_folders(self):
+        self.make_png(self.base / "root.png")
+        self.make_png(self.base / "Group_1" / "sub" / "s.png")
+        self.win.refresh_all()
+        rows = self.tree_rows()
+        self.assertEqual(rows[0], ("Group_1", "2 (+1)"))
+        self.assertEqual(rows[-1][0], "root.png")
+        top = self.win.tree.topLevelItem(0)
+        top.setExpanded(True)
+        self.assertEqual([top.child(i).text(0) for i in range(top.childCount())], ["sub", "g1_1.png", "g1_2.png"])
+        top.child(0).setExpanded(True)
+        self.win.refresh_all()
+        top = self.win.tree.topLevelItem(0)
+        self.assertTrue(top.isExpanded())
+        self.assertTrue(top.child(0).isExpanded())
+        self.assertEqual(top.child(0).child(0).text(0), "s.png")
+
+    def test_double_click_root_image_opens_base(self):
+        self.make_png(self.base / "root.png")
+        self.win.refresh_all()
+        tree = self.win.tree
+        tree._double_clicked(tree.topLevelItem(tree.topLevelItemCount() - 1), 0)
+        self.assertEqual(self.win.active.pane.folder, self.base)
+        self.assertEqual(self.win.active.pane.current_path().name, "root.png")
+
+    def test_split_in_nested_folder_creates_sibling(self):
+        self.make_png(self.base / "Group_1" / "sub" / "s.png")
+        pane = self.win.open_folder(self.base / "Group_1" / "sub").pane
+        pane.grid.selectAll()
+        self.assertEqual(self.win.parent_for(pane.folder), self.base / "Group_1")
+        self.assertEqual(self.win.parent_for(self.base), self.base)
+        self.win.split(pane, "sub_2")
+        self.assertTrue((self.base / "Group_1" / "sub_2" / "s.png").exists())
+
+    def test_suggest_name_uses_template_when_set(self):
+        self.assertEqual(self.win.suggest_name(self.base, "Group_1"), "Group_12")
+        self.win.settings["folder_template"] = [{"tag": "text", "value": "Set"}, {"tag": "num", "width": 2}]
+        self.assertEqual(self.win.suggest_name(self.base, "Group_1"), "Set_01")
+
+    def test_merge_refuses_different_parents(self):
+        self.make_png(self.base / "Group_1" / "sub" / "s.png")
+        self.win.merge([self.base / "Group_1" / "sub", self.base / "Group_2"])
+        self.assertTrue((self.base / "Group_1" / "sub" / "s.png").exists())
+        self.assertEqual(self.win.undo_stack, [])
+
+    def test_transfer_dialog_lists_all_levels(self):
+        (self.base / "Group_1" / "sub").mkdir()
+        dialog = self.ui.TransferDialog(self.win, [self.base / "Group_2" / "g2_1.png"], self.base / "Group_2", "move")
+        texts = [dialog.list.item(i).text() for i in range(dialog.list.count())]
+        self.assertTrue(texts[0].startswith("(folder chính)"))
+        self.assertTrue(texts[1].startswith("Group_1  "))
+        self.assertTrue(texts[2].startswith(str(Path("Group_1") / "sub")))
+        dialog.deleteLater()
+
     def test_tree_lists_folders_in_natural_order_with_counts(self):
         self.assertEqual(
             self.tree_rows(),

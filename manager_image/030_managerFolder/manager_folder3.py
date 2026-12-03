@@ -155,56 +155,80 @@ class FolderTree(QTreeWidget):
         self.itemDoubleClicked.connect(self._double_clicked)
         win.loader.ready.connect(self._thumb_ready)
 
+    def _folder_item(self, folder: Path) -> QTreeWidgetItem:
+        direct, deep = ops.count_images(folder), ops.count_images_deep(folder)
+        # ponytail: đếm đồng bộ, cây hàng chục nghìn folder thì chuyển sang đếm ở luồng nền
+        item = QTreeWidgetItem([folder.name, f"{direct} (+{deep})" if deep else str(direct)])
+        item.setData(0, PATH_ROLE, str(folder))
+        item.setData(0, KIND_ROLE, "folder")
+        item.setChildIndicatorPolicy(QTreeWidgetItem.ShowIndicator)
+        item.setTextAlignment(1, Qt.AlignRight | Qt.AlignVCenter)
+        return item
+
+    def _image_item(self, path: Path) -> QTreeWidgetItem:
+        item = QTreeWidgetItem([path.name])
+        item.setData(0, PATH_ROLE, str(path))
+        item.setData(0, KIND_ROLE, "image")
+        item.setToolTip(0, path.name)
+        self._thumb_items.setdefault(str(path), []).append(item)
+        self._apply_icon(item)
+        return item
+
+    def _children(self, folder: Path) -> list[QTreeWidgetItem]:
+        """Folder con trước, ảnh sau, đều natural sort."""
+        try:
+            folders, images = ops.list_subfolders(folder), ops.list_images(folder)
+        except OSError:
+            return []
+        return [self._folder_item(f) for f in folders] + [self._image_item(p) for p in images]
+
+    def _all_items(self):
+        stack = [self.topLevelItem(i) for i in range(self.topLevelItemCount())]
+        while stack:
+            item = stack.pop()
+            yield item
+            stack.extend(item.child(i) for i in range(item.childCount()))
+
     def populate(self):
         self.clear()
         self._thumb_items.clear()
         if self.win.base is None:
             return
-        for folder in ops.list_subfolders(self.win.base):
-            item = QTreeWidgetItem([folder.name, str(ops.count_images(folder))])
-            item.setData(0, PATH_ROLE, str(folder))
-            item.setData(0, KIND_ROLE, "folder")
-            item.setChildIndicatorPolicy(QTreeWidgetItem.ShowIndicator)
-            item.setTextAlignment(1, Qt.AlignRight | Qt.AlignVCenter)
-            self.addTopLevelItem(item)
+        self.addTopLevelItems(self._children(self.win.base))
         self.resizeColumnToContents(0)
 
     def refresh(self):
-        tops = [self.topLevelItem(i) for i in range(self.topLevelItemCount())]
-        expanded = {item.data(0, PATH_ROLE) for item in tops if item.isExpanded()}
+        expanded = {item.data(0, PATH_ROLE) for item in self._all_items() if item.isExpanded()}
         self.populate()
-        for i in range(self.topLevelItemCount()):
-            item = self.topLevelItem(i)
+        # Mở cha trước, nạp con ngay (không trông vào signal itemExpanded), rồi mới xét tới con.
+        stack = [self.topLevelItem(i) for i in range(self.topLevelItemCount())]
+        while stack:
+            item = stack.pop()
             if item.data(0, PATH_ROLE) in expanded:
+                self._load_children(item)
                 item.setExpanded(True)
+                stack.extend(item.child(i) for i in range(item.childCount()))
 
     def set_thumb_mode(self, on: bool):
         self.thumb_mode = on
         self.setIconSize(QSize(TREE_THUMB, TREE_THUMB) if on else QSize(16, 16))
-        for i in range(self.topLevelItemCount()):
-            folder = self.topLevelItem(i)
-            for j in range(folder.childCount()):
-                self._apply_icon(folder.child(j))
+        for item in self._all_items():
+            if item.data(0, KIND_ROLE) == "image":
+                self._apply_icon(item)
 
     def _load_children(self, item: QTreeWidgetItem):
         if item.data(0, KIND_ROLE) != "folder" or item.data(0, LOADED_ROLE):
             return
         item.setData(0, LOADED_ROLE, True)
-        for path in ops.list_images(Path(item.data(0, PATH_ROLE))):
-            child = QTreeWidgetItem([path.name])
-            child.setData(0, PATH_ROLE, str(path))
-            child.setData(0, KIND_ROLE, "image")
-            child.setToolTip(0, path.name)
-            item.addChild(child)
-            self._thumb_items.setdefault(str(path), []).append(child)
-            self._apply_icon(child)
+        item.addChildren(self._children(Path(item.data(0, PATH_ROLE))))
+        item.setChildIndicatorPolicy(QTreeWidgetItem.DontShowIndicatorWhenChildless)
 
-    def _apply_icon(self, child: QTreeWidgetItem):
+    def _apply_icon(self, item: QTreeWidgetItem):
         if not self.thumb_mode:
-            child.setIcon(0, QIcon())
+            item.setIcon(0, QIcon())
             return
-        pix = self.win.loader.get(Path(child.data(0, PATH_ROLE)), TREE_THUMB)
-        child.setIcon(0, QIcon(pix) if pix is not None else QIcon())
+        pix = self.win.loader.get(Path(item.data(0, PATH_ROLE)), TREE_THUMB)
+        item.setIcon(0, QIcon(pix) if pix is not None else QIcon())
 
     def _thumb_ready(self, path: str, size: int):
         if size == TREE_THUMB and self.thumb_mode:
@@ -259,9 +283,8 @@ class FolderTree(QTreeWidget):
         item = self.itemAt(event.pos())
         if item is None:
             return None
-        if item.data(0, KIND_ROLE) == "image":
-            item = item.parent()
-        return Path(item.data(0, PATH_ROLE))
+        path = Path(item.data(0, PATH_ROLE))
+        return path.parent if item.data(0, KIND_ROLE) == "image" else path
 
     def dragEnterEvent(self, event):
         if event.mimeData().hasFormat(MIME_FILES):
@@ -766,7 +789,8 @@ class TransferDialog(QDialog):
         self._browsed: Path | None = None
         count = sum(ops.is_image(p) for p in paths) or len(paths)
         self.setWindowTitle(f"Chuyển {count} ảnh từ {source.name} tới…")
-        self.counts = {f: ops.count_images(f) for f in ops.list_subfolders(win.base)}
+        self.base = win.base
+        self.counts = {f: ops.count_images(f) for f in [win.base] + ops.all_folders(win.base)}
 
         self.filter = QLineEdit()
         self.filter.setPlaceholderText("Lọc theo tên")
@@ -799,25 +823,33 @@ class TransferDialog(QDialog):
         self.resize(420, 480)
         self._fill()
 
+    def _label(self, folder: Path) -> str:
+        return "(folder chính)" if ops.same_path(folder, self.base) else str(folder.relative_to(self.base))
+
+    def _sort_key(self, folder: Path) -> list:
+        return [ops.natural_key(part) for part in folder.relative_to(self.base).parts]
+
     def _fill(self):
         text = self.filter.text().lower()
         self.list.clear()
         for folder, count in self.counts.items():
-            if text not in folder.name.lower():
+            label = self._label(folder)
+            if text not in label.lower():
                 continue
             is_source = ops.same_path(folder, self.source)
-            item = QListWidgetItem(f"{folder.name}  ({count})" + ("  — nguồn" if is_source else ""))
+            item = QListWidgetItem(f"{label}  ({count})" + ("  — nguồn" if is_source else ""))
             item.setData(PATH_ROLE, str(folder))
             if is_source:
                 item.setFlags(Qt.NoItemFlags)
             self.list.addItem(item)
 
     def _new_folder(self):
-        dialog = NameDialog(self, self.win.base, ops.next_folder_name(self.win.base, self.source.name), "Folder mới")
+        parent = self.win.parent_for(self.source)
+        dialog = NameDialog(self, parent, self.win.suggest_name(parent, self.source.name), "Folder mới")
         if dialog.exec_() != QDialog.Accepted:
             return
         self.counts[dialog.folder] = 0
-        self.counts = dict(sorted(self.counts.items(), key=lambda kv: ops.natural_key(kv[0].name)))
+        self.counts = dict(sorted(self.counts.items(), key=lambda kv: self._sort_key(kv[0])))
         self.filter.clear()
         self._fill()
         for i in range(self.list.count()):
@@ -1091,28 +1123,56 @@ class MainWindow(QMainWindow):
         if self.active is not None:
             self.split(self.active.pane)
 
-    def split(self, pane: FolderPane):
+    def parent_for(self, folder: Path | None) -> Path:
+        """Folder cha để tạo folder anh em; folder chính thì tạo bên trong nó."""
+        if folder is None or ops.same_path(folder, self.base):
+            return self.base
+        return folder.parent
+
+    def _last_subfolder_name(self, parent: Path) -> str:
+        subfolders = ops.list_subfolders(parent)
+        return subfolders[-1].name if subfolders else "001"
+
+    def suggest_name(self, parent: Path, sample: str) -> str:
+        tokens = self.settings.get("folder_template")
+        if ops.validate_template(tokens, allow_stem=False) is None:
+            return ops.next_template_name(parent, tokens)
+        return ops.next_folder_name(parent, sample)
+
+    def split(self, pane: FolderPane, name: str | None = None):
         paths = pane.selected_paths()
         if not paths or self.base is None or pane.folder is None:
             self.say("Chọn ảnh cần tách trước.")
             return
-        dialog = NameDialog(self, self.base, ops.next_folder_name(self.base, pane.folder.name), "Tách ra folder mới")
-        if dialog.exec_() == QDialog.Accepted:
-            self.log(f"Tạo folder: {dialog.folder.name}")
-            self.request_transfer(paths, dialog.folder, "move", confirm=False)
+        parent = self.parent_for(pane.folder)
+        if name is None:
+            sample = self._last_subfolder_name(parent) if ops.same_path(pane.folder, self.base) else pane.folder.name
+            dialog = NameDialog(self, parent, self.suggest_name(parent, sample), "Tách ra folder mới")
+            if dialog.exec_() != QDialog.Accepted:
+                return
+            folder = dialog.folder
+        else:
+            folder = ops.create_folder(parent, name)
+        self.log(f"Tạo folder: {folder.name}")
+        self.request_transfer(paths, folder, "move", confirm=False)
 
     def new_folder(self):
         if self.base is None:
             return
-        folders = self.tree.selected_folders() or ops.list_subfolders(self.base)
-        sample = folders[-1].name if folders else "001"
-        dialog = NameDialog(self, self.base, ops.next_folder_name(self.base, sample), "Folder mới")
+        items = self.tree.selectedItems()
+        path = Path(items[0].data(0, PATH_ROLE)) if items else None
+        parent = path.parent if path is not None else self.base
+        sample = path.name if path is not None and path.is_dir() else self._last_subfolder_name(parent)
+        dialog = NameDialog(self, parent, self.suggest_name(parent, sample), "Folder mới")
         if dialog.exec_() == QDialog.Accepted:
             self.say(f"Tạo folder: {dialog.folder.name}")
             self.refresh_all()
 
     def merge(self, folders: list[Path]):
         if len(folders) < 2:
+            return
+        if any(not ops.same_path(f.parent, folders[0].parent) for f in folders):
+            self.say("Chỉ gộp được các folder cùng cấp.")
             return
         target = ops.merge_target(folders)
         if target is None:
