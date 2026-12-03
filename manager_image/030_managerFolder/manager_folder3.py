@@ -31,6 +31,7 @@ CACHE_LIMIT = 300  # ponytail: LRU theo số ảnh, đổi sang giới hạn the
 PATH_ROLE = Qt.UserRole
 KIND_ROLE = Qt.UserRole + 1
 LOADED_ROLE = Qt.UserRole + 2
+ALWAYS_ON = {"pick_base", "quit", "undo", "tree_mode", "dock_mode", "log"}  # các mục dùng được khi chưa chọn folder chính
 
 
 # ------------------------------ Tiện ích ------------------------------
@@ -922,16 +923,15 @@ class MainWindow(QMainWindow):
         self.addDockWidget(Qt.BottomDockWidgetArea, self.log_dock)
         self.resizeDocks([self.log_dock], [110], Qt.Vertical)
 
+        self._build_menus()
         toolbar = self.addToolBar("Chính")
         toolbar.setObjectName("main_toolbar")
         toolbar.setMovable(False)
-        toolbar.addAction("Chọn folder chính…", self.pick_base)
+        toolbar.addAction(self.acts["pick_base"])
         self.lbl_base = QLabel("  (chưa chọn folder chính)  ")
         toolbar.addWidget(self.lbl_base)
-        self._action(toolbar, "Làm mới", "F5", self.refresh_all)
-        self._action(toolbar, "Undo", "Ctrl+Z", self.undo_last)
-        self._action(None, "Tách ra folder mới", "Ctrl+N", self._split_active)
-        self._action(None, "Đưa vào Thùng rác", "Delete", self.delete_selected)
+        toolbar.addAction(self.acts["refresh"])
+        toolbar.addAction(self.acts["undo"])
 
         QApplication.instance().focusChanged.connect(self._focus_changed)
         geometry = self.settings.get("geometry")
@@ -940,15 +940,87 @@ class MainWindow(QMainWindow):
         last = self.settings.get("last_base")
         if isinstance(last, str) and Path(last).is_dir():
             self.set_base(Path(last))
+        self._update_actions()
 
-    def _action(self, toolbar, text: str, shortcut: str, slot) -> QAction:
-        action = QAction(text, self)
-        action.setShortcut(shortcut)
-        action.triggered.connect(slot)
-        self.addAction(action)
-        if toolbar is not None:
-            toolbar.addAction(action)
-        return action
+    def _menu_items(self) -> list[tuple[str, str, list]]:
+        """(khóa menu, tiêu đề, mục). Mỗi mục là (khóa action, chữ, phím tắt, slot); None là đường kẻ."""
+        return [
+            ("file", "Tệp", [
+                ("pick_base", "Chọn folder chính…", "Ctrl+O", self.pick_base),
+                ("refresh", "Làm mới", "F5", self.refresh_all),
+                None,
+                ("quit", "Thoát", "Ctrl+Q", self.close),
+            ]),
+            ("edit", "Sửa", [
+                ("undo", "Hoàn tác", "Ctrl+Z", self.undo_last),
+                ("trash", "Đưa vào Thùng rác", "Delete", self.delete_selected),
+            ]),
+            ("folder", "Folder", [
+                ("new_folder", "Folder mới…", "Ctrl+Shift+N", self.new_folder),
+                ("split", "Tách ra folder mới…", "Ctrl+N", self._split_active),
+                ("merge", "Merge folder đã chọn", "Ctrl+M", self.merge_selected),
+            ]),
+            ("image", "Ảnh", [
+                ("copy_to", "Copy tới…", "Ctrl+Shift+C", lambda: self.ask_transfer(self.focused_images(), "copy")),
+                ("move_to", "Move tới…", "Ctrl+Shift+M", lambda: self.ask_transfer(self.focused_images(), "move")),
+            ]),
+            ("cleanup", "Dọn dẹp", []),
+            ("view", "Xem", [
+                ("tree_mode", "Cây: Thumb/Tên", "Ctrl+T", self.toggle_tree_mode),
+                ("dock_mode", "Docker: Lưới/Ảnh đơn", "Ctrl+G", self.toggle_dock_mode),
+            ]),
+        ]
+
+    def _build_menus(self):
+        self.acts: dict[str, QAction] = {}
+        self.menus: dict[str, QMenu] = {}
+        for menu_key, title, items in self._menu_items():
+            menu = self.menuBar().addMenu(title)
+            self.menus[menu_key] = menu
+            for item in items:
+                if item is None:
+                    menu.addSeparator()
+                    continue
+                key, text, shortcut, slot = item
+                action = QAction(text, self)
+                if shortcut:
+                    action.setShortcut(shortcut)
+                action.triggered.connect(slot)
+                menu.addAction(action)
+                self.acts[key] = action
+        log = self.log_dock.toggleViewAction()
+        log.setText("Hiện/ẩn Log")
+        log.setShortcut("Ctrl+L")
+        self.menus["view"].addAction(log)
+        self.acts["log"] = log
+
+    def _update_actions(self):
+        for key, action in self.acts.items():
+            if key not in ALWAYS_ON:
+                action.setEnabled(self.base is not None)
+
+    def _tree_has_focus(self) -> bool:
+        focus = QApplication.focusWidget()
+        return focus is not None and (focus is self.tree or self.tree.isAncestorOf(focus))
+
+    def focused_images(self) -> list[Path]:
+        if self._tree_has_focus():
+            return self.tree.selected_images()
+        return self.active.pane.selected_paths() if self.active else []
+
+    def merge_selected(self):
+        folders = self.tree.selected_folders()
+        if len(folders) < 2:
+            self.say("Chọn ≥ 2 folder trong cây để merge.")
+            return
+        self.merge(folders)
+
+    def toggle_tree_mode(self):
+        self._set_tree_mode(not self.tree.thumb_mode)
+
+    def toggle_dock_mode(self):
+        if self.active is not None:
+            self.active.pane.toggle_mode()
 
     # --- log, trạng thái, settings ---
     def log(self, text: str):
@@ -989,6 +1061,7 @@ class MainWindow(QMainWindow):
         for dock in list(self.docks):
             dock.close()
         self.tree.populate()
+        self._update_actions()
         self.settings["last_base"] = str(folder)
         self._save_settings()
 
@@ -1062,6 +1135,7 @@ class MainWindow(QMainWindow):
             self.tree.clear()
             for dock in list(self.docks):
                 dock.close()
+            self._update_actions()
             return
         self.tree.refresh()
         for dock in list(self.docks):
@@ -1213,12 +1287,7 @@ class MainWindow(QMainWindow):
         self.refresh_all()
 
     def delete_selected(self):
-        focus = QApplication.focusWidget()
-        if focus is not None and (focus is self.tree or self.tree.isAncestorOf(focus)):
-            paths = self.tree.selected_images()
-        else:
-            paths = self.active.pane.selected_paths() if self.active else []
-        self.delete_paths(paths)
+        self.delete_paths(self.focused_images())
 
     def trash_folders(self, folders: list[Path]):
         names = ", ".join(f.name for f in folders)

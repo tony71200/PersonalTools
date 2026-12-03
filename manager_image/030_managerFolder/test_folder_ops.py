@@ -545,10 +545,37 @@ class UiSmokeTest(TempDirTest):
         self.win = self.new_window()
         self.win.set_base(self.base)
 
-    def new_window(self):
-        win = self.ui.MainWindow(settings_file=self.settings_file)
+    def new_window(self, settings_file=None):
+        win = self.ui.MainWindow(settings_file=settings_file or self.settings_file)
         self.addCleanup(self.close_window, win)
         return win
+
+    def test_menu_bar_has_menus_and_shortcuts(self):
+        titles = [a.text() for a in self.win.menuBar().actions()]
+        self.assertEqual(titles, ["Tệp", "Sửa", "Folder", "Ảnh", "Dọn dẹp", "Xem"])
+        expected = {
+            "pick_base": "Ctrl+O", "refresh": "F5", "quit": "Ctrl+Q",
+            "undo": "Ctrl+Z", "trash": "Del",
+            "new_folder": "Ctrl+Shift+N", "split": "Ctrl+N", "merge": "Ctrl+M",
+            "copy_to": "Ctrl+Shift+C", "move_to": "Ctrl+Shift+M",
+            "tree_mode": "Ctrl+T", "dock_mode": "Ctrl+G", "log": "Ctrl+L",
+        }
+        for key, shortcut in expected.items():
+            self.assertEqual(self.win.acts[key].shortcut().toString(), shortcut, key)
+
+    def test_view_actions_toggle(self):
+        self.win.acts["tree_mode"].trigger()
+        self.assertFalse(self.win.tree.thumb_mode)
+        pane = self.win.open_folder(self.base / "Group_1").pane
+        self.win.acts["dock_mode"].trigger()
+        self.assertTrue(pane.is_single())
+
+    def test_actions_need_base(self):
+        empty = self.new_window(self.root / "other.json")
+        self.assertIsNone(empty.base)
+        self.assertFalse(empty.acts["refresh"].isEnabled())
+        self.assertTrue(empty.acts["pick_base"].isEnabled())
+        self.assertTrue(self.win.acts["refresh"].isEnabled())
 
     def close_window(self, win):
         from PyQt5.QtCore import QThreadPool
