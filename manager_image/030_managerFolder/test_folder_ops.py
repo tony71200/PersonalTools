@@ -605,6 +605,31 @@ class UiSmokeTest(TempDirTest):
         for key in ("folder_format", "renumber", "batch_rename"):
             self.assertIn(key, self.win.acts)
 
+    def test_trash_empty_folders(self):
+        (self.base / "Group_3" / "empty").mkdir()
+        self.win.trash_empty(ops.find_empty_folders(self.base))
+        self.assertFalse((self.base / "Group_3" / "empty").exists())
+        self.assertEqual(self.trashed, [self.base / "Group_3" / "empty"])
+
+    def test_flatten_single_image_folder_and_undo(self):
+        self.make_png(self.base / "Group_2" / "one" / "o.png")
+        self.win.open_folder(self.base / "Group_2" / "one")
+        self.win.flatten(ops.find_single_image_folders(self.base))
+        self.assertTrue((self.base / "Group_2" / "o.png").exists())
+        self.assertFalse((self.base / "Group_2" / "one").exists())
+        self.assertEqual(self.win.docks, [])
+        self.win.undo_last()
+        self.assertTrue((self.base / "Group_2" / "one" / "o.png").exists())
+
+    def test_cleanup_dialog_checks_all_by_default(self):
+        dialog = self.ui.CleanupDialog(self.win, "t", ["a", "b", "c"])
+        self.assertEqual(dialog.checked(), [0, 1, 2])
+        dialog.set_all(False)
+        self.assertEqual(dialog.checked(), [])
+        self.assertIn("clean_empty", self.win.acts)
+        self.assertIn("flatten_single", self.win.acts)
+        dialog.deleteLater()
+
     def test_view_actions_toggle(self):
         self.win.acts["tree_mode"].trigger()
         self.assertFalse(self.win.tree.thumb_mode)

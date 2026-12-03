@@ -1049,6 +1049,44 @@ class TextDialog(QDialog):
         super().accept()
 
 
+class CleanupDialog(QDialog):
+    """Danh sách có ô tick (tick sẵn tất cả); OK trả các dòng đang tick qua checked()."""
+
+    def __init__(self, parent, title: str, rows: list[str]):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.list = QListWidget()
+        for text in rows:
+            item = QListWidgetItem(text)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked)
+            self.list.addItem(item)
+        all_button = QPushButton("Chọn hết")
+        all_button.clicked.connect(lambda: self.set_all(True))
+        none_button = QPushButton("Bỏ hết")
+        none_button.clicked.connect(lambda: self.set_all(False))
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        row = QHBoxLayout()
+        row.addWidget(all_button)
+        row.addWidget(none_button)
+        row.addStretch(1)
+        row.addWidget(buttons)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("Bỏ tick những mục muốn giữ:"))
+        layout.addWidget(self.list, 1)
+        layout.addLayout(row)
+        self.resize(520, 480)
+
+    def set_all(self, on: bool):
+        for i in range(self.list.count()):
+            self.list.item(i).setCheckState(Qt.Checked if on else Qt.Unchecked)
+
+    def checked(self) -> list[int]:
+        return [i for i in range(self.list.count()) if self.list.item(i).checkState() == Qt.Checked]
+
+
 # ------------------------------ Cửa sổ chính ------------------------------
 class MainWindow(QMainWindow):
     def __init__(self, settings_file: Path | None = None):
@@ -1142,7 +1180,10 @@ class MainWindow(QMainWindow):
                 None,
                 ("batch_rename", "Đổi tên hàng loạt…", "", self.batch_rename_images),
             ]),
-            ("cleanup", "Dọn dẹp", []),
+            ("cleanup", "Dọn dẹp", [
+                ("clean_empty", "Xóa folder rỗng…", "", self.clean_empty_folders),
+                ("flatten_single", "Gỡ folder chỉ có 1 ảnh…", "", self.flatten_single_folders),
+            ]),
             ("view", "Xem", [
                 ("tree_mode", "Cây: Thumb/Tên", "Ctrl+T", self.toggle_tree_mode),
                 ("dock_mode", "Docker: Lưới/Ảnh đơn", "Ctrl+G", self.toggle_dock_mode),
@@ -1591,6 +1632,48 @@ class MainWindow(QMainWindow):
             except OSError as e:
                 self.log(str(e))
         self.refresh_all()
+
+    def _rel(self, path: Path) -> str:
+        return str(path.relative_to(self.base))
+
+    def clean_empty_folders(self):
+        folders = ops.find_empty_folders(self.base)
+        if not folders:
+            self.say("Không có folder rỗng.")
+            return
+        dialog = CleanupDialog(self, f"Xóa {len(folders)} folder rỗng", [self._rel(f) for f in folders])
+        if dialog.exec_() == QDialog.Accepted:
+            self.trash_empty([folders[i] for i in dialog.checked()])
+
+    def trash_empty(self, folders: list[Path]):
+        errors = []
+        for folder in folders:
+            try:
+                ops.trash(folder)
+            except OSError as e:
+                errors.append(str(e))
+        self.say(f"Đã đưa {len(folders) - len(errors)} folder rỗng vào Thùng rác.")
+        for error in errors:
+            self.log(error)
+        if errors:
+            QMessageBox.warning(self, "Lỗi", "\n".join(errors[:40]))
+        self.refresh_all()
+
+    def flatten_single_folders(self):
+        items = ops.find_single_image_folders(self.base)
+        if not items:
+            self.say("Không có folder chỉ có 1 ảnh.")
+            return
+        rows = [f"{self._rel(folder)} → {image.name}" for folder, image in items]
+        dialog = CleanupDialog(self, f"Gỡ {len(items)} folder chỉ có 1 ảnh", rows)
+        if dialog.exec_() == QDialog.Accepted:
+            self.flatten([items[i] for i in dialog.checked()])
+
+    def flatten(self, items: list[tuple[Path, Path]]):
+        if not items:
+            return
+        report = ops.flatten_folders(items, self.base)
+        self.finish_report(report, report.label)
 
     def undo_last(self):
         if not self.undo_stack:
