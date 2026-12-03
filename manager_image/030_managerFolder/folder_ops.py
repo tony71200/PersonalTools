@@ -56,6 +56,30 @@ def count_files(folder: Path) -> int:
         return 0
 
 
+def count_images_deep(folder: Path) -> int:
+    """Số ảnh trong các folder con cháu (không tính ảnh nằm thẳng trong `folder`)."""
+    walker = os.walk(folder)  # os.walk bỏ qua lỗi truy cập
+    next(walker, None)
+    return sum(is_image(Path(name)) for _root, _dirs, files in walker for name in files)
+
+
+def all_folders(base: Path) -> list[Path]:
+    """Mọi folder con cháu của `base` theo thứ tự cây: cha trước con, natural sort từng cấp."""
+    found: list[Path] = []
+
+    def walk(folder: Path):
+        try:
+            subfolders = list_subfolders(folder)
+        except OSError:
+            return
+        for sub in subfolders:
+            found.append(sub)
+            walk(sub)
+
+    walk(Path(base))
+    return found
+
+
 def file_group(path: Path) -> list[Path]:
     """Ảnh và các file đi kèm: mọi file thường cùng folder có cùng stem."""
     path = Path(path)

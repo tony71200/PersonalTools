@@ -82,6 +82,25 @@ class ListingTest(TempDirTest):
         self.assertEqual(ops.count_files(folder), 5)
         self.assertEqual(ops.count_images(self.root / "missing"), 0)
 
+    def test_count_images_deep_skips_direct_images(self):
+        a = self.root / "A"
+        make(a / "1.png")
+        make(a / "B" / "2.png")
+        make(a / "B" / "n.txt")
+        make(a / "B" / "C" / "3.jpg")
+        self.assertEqual(ops.count_images(a), 1)
+        self.assertEqual(ops.count_images_deep(a), 2)
+        self.assertEqual(ops.count_images_deep(a / "B" / "C"), 0)
+        self.assertEqual(ops.count_images_deep(self.root / "missing"), 0)
+
+    def test_all_folders_in_tree_order(self):
+        for name in ("Group_10", "Group_2/x", "Group_1"):
+            (self.root / name).mkdir(parents=True)
+        self.assertEqual(
+            ops.all_folders(self.root),
+            [self.root / "Group_1", self.root / "Group_2", self.root / "Group_2" / "x", self.root / "Group_10"],
+        )
+
     def test_file_group_takes_same_stem_only(self):
         folder = self.root / "f"
         for name in ("001.png", "001.txt", "001.json", "0010.png", "002.png"):
