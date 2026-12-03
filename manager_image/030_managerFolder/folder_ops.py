@@ -435,6 +435,83 @@ def merge_folders(target: Path, sources: list[Path]) -> MergeResult:
     return result
 
 
+JUNK_FILES = {"thumbs.db", "desktop.ini", ".ds_store"}
+
+
+def is_junk(name: str) -> bool:
+    return name.lower() in JUNK_FILES
+
+
+def _rel_key(path: Path, base: Path) -> list:
+    return [natural_key(part) for part in Path(path).relative_to(base).parts]
+
+
+def find_empty_folders(base: Path) -> list[Path]:
+    """Folder không có file (trừ file rác) và mọi folder con cũng rỗng; chỉ trả cấp cao nhất, không gồm base."""
+    base = Path(base)
+    found: list[Path] = []
+
+    def check(folder: Path) -> bool:
+        try:
+            with os.scandir(folder) as it:
+                entries = list(it)
+        except OSError:
+            return False
+        subfolders = [Path(e.path) for e in entries if e.is_dir(follow_symlinks=False)]
+        empty_subs = [s for s in subfolders if check(s)]  # gọi check cho mọi folder con
+        empty = len(empty_subs) == len(subfolders) and all(
+            is_junk(e.name) for e in entries if not e.is_dir(follow_symlinks=False)
+        )
+        if not empty or same_path(folder, base):
+            found.extend(empty_subs)
+        return empty
+
+    check(base)
+    return sorted(found, key=lambda p: _rel_key(p, base))
+
+
+def find_single_image_folders(base: Path) -> list[tuple[Path, Path]]:
+    """(folder, ảnh): đúng 1 ảnh, không có folder con, file khác chỉ là file đi kèm hoặc file rác."""
+    found = []
+    for folder in all_folders(base):
+        try:
+            with os.scandir(folder) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        if any(e.is_dir() for e in entries):
+            continue
+        images = [Path(e.path) for e in entries if is_image(Path(e.name))]
+        if len(images) != 1:
+            continue
+        stem = images[0].stem
+        if all(Path(e.name).stem == stem or is_junk(e.name) for e in entries):
+            found.append((folder, images[0]))
+    return found
+
+
+def flatten_folders(items, base: Path) -> Report:
+    """Chuyển ảnh (kèm file đi kèm) ra folder cha, bỏ file rác, xóa folder đã rỗng. Một Report cho cả lượt."""
+    report = Report("move", Path(base), label=f"Gỡ {len(items)} folder 1 ảnh")
+    for folder, image in items:
+        part = transfer([image], folder.parent, "move")
+        report.done += part.done
+        report.renamed += part.renamed
+        report.identical += part.identical
+        report.errors += part.errors
+        if part.errors:
+            continue
+        try:
+            with os.scandir(folder) as it:
+                junk = [Path(e.path) for e in it if e.is_file() and is_junk(e.name)]
+            for path in junk:
+                trash(path)
+            folder.rmdir()
+        except OSError as e:
+            report.errors.append(f"{folder}: chưa xóa được folder ({e})")
+    return report
+
+
 def settings_path() -> Path:
     appdata = os.environ.get("APPDATA")
     if appdata:

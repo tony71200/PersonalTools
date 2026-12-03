@@ -433,6 +433,66 @@ class MergeTest(TempDirTest):
         self.assertEqual(sorted(p.name for p in self.g2.iterdir()), ["b.png", "b.txt"])
 
 
+class CleanupTest(TempDirTest):
+    def test_find_empty_folders_topmost_only(self):
+        r = self.root
+        (r / "A" / "x" / "y").mkdir(parents=True)
+        make(r / "B" / "keep.png")
+        (r / "B" / "e").mkdir()
+        make(r / "C" / "Thumbs.db")
+        make(r / "D" / "note.txt")
+        self.assertEqual(ops.find_empty_folders(r), [r / "A", r / "B" / "e", r / "C"])
+
+    def test_find_empty_never_returns_base(self):
+        self.assertEqual(ops.find_empty_folders(self.root), [])
+
+    def test_find_single_image_folders(self):
+        r = self.root
+        make(r / "ok" / "a.png")
+        make(r / "ok" / "a.txt")
+        make(r / "ok" / "desktop.ini")
+        make(r / "two" / "a.png")
+        make(r / "two" / "b.png")
+        make(r / "odd" / "a.png")
+        make(r / "odd" / "b.txt")
+        make(r / "nest" / "a.png")
+        make(r / "nest" / "sub" / "s.png")
+        make(r / "root.png")
+        self.assertEqual(
+            ops.find_single_image_folders(r),
+            [(r / "nest" / "sub", r / "nest" / "sub" / "s.png"), (r / "ok", r / "ok" / "a.png")],
+        )
+
+    def test_flatten_moves_image_up_then_undo(self):
+        g = self.root / "G"
+        make(g / "one" / "a.png", b"a")
+        make(g / "one" / "a.txt", b"t")
+        make(g / "one" / "Thumbs.db")
+        report = ops.flatten_folders(ops.find_single_image_folders(self.root), self.root)
+        self.assertEqual(report.errors, [])
+        self.assertEqual(report.label, "Gỡ 1 folder 1 ảnh")
+        self.assertEqual(sorted(p.name for p in g.iterdir()), ["a.png", "a.txt"])
+        self.assertEqual(ops.undo(report), [])
+        self.assertEqual(sorted(p.name for p in (g / "one").iterdir()), ["a.png", "a.txt"])
+
+    def test_flatten_renames_on_conflict(self):
+        g = self.root / "G"
+        make(g / "a.png", b"other")
+        make(g / "one" / "a.png", b"a")
+        report = ops.flatten_folders([(g / "one", g / "one" / "a.png")], self.root)
+        self.assertEqual(sorted(p.name for p in g.iterdir()), ["a.png", "a_1.png"])
+        self.assertEqual(report.renamed, [("a.png", "a_1.png")])
+
+    def test_flatten_identical_trashes_source_and_removes_folder(self):
+        g = self.root / "G"
+        make(g / "a.png", b"a")
+        make(g / "one" / "a.png", b"a")
+        make(g / "one" / "a.txt", b"t")
+        report = ops.flatten_folders([(g / "one", g / "one" / "a.png")], self.root)
+        self.assertEqual(report.identical, [g / "one" / "a.png"])
+        self.assertEqual(sorted(p.name for p in g.iterdir()), ["a.png", "a.txt"])
+
+
 class SettingsTest(TempDirTest):
     def test_settings_path_uses_appdata(self):
         with mock.patch.dict(os.environ, {"APPDATA": str(self.root)}):
