@@ -10,6 +10,7 @@ App PyQt5 để sắp xếp ảnh theo folder. App có cây folder kèm số ả
 | `folder_ops.py` | Logic không dùng giao diện: sắp xếp, đặt tên folder, chuyển file, undo, settings. |
 | `test_folder_ops.py` | Test cho `folder_ops.py` và smoke test giao diện. |
 | `MacOS.qss` | Stylesheet. |
+| `search_Image.py` | Tìm ảnh trong cây folder (so thumbnail, dùng GPU nếu có): `python search_Image.py <folder> <ảnh1> [ảnh2 ...]`. Cần `torch`, `numpy`, `Pillow`. |
 
 ## Cài và chạy
 
